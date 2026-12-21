@@ -1180,6 +1180,99 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// Decode GEMV for sm_70/sm_72. One warp owns two output rows and walks K with
+// the same dp4a dot as MMVQ, so the q8_1 activation is reused across those rows.
+// This is the grouping the Xavier q4 kernel measured as fastest for one token:
+// expert rows are short, and splitting that K across several warps leaves them idle.
+template <ggml_type type, int rows_per_warp>
+__launch_bounds__(128, 2)
+static __global__ void mul_mat_vec_volta(
+        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
+        const float * __restrict__ x_scale, float * __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint3 sample_ratio, const uint32_t stride_sample_x,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    constexpr int warp_size = 32;
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+    constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row0 = (blockIdx.x * blockDim.y + warp) * rows_per_warp;
+    if (row0 >= (int) nrows_x) {
+        return;
+    }
+    const int blocks_per_row_x = ncols_x / qk;
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t channel_x   = ids ? (uint32_t) ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y   = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_dst*stride_sample_y + channel_y*stride_channel_y;
+    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+
+    float acc[rows_per_warp] = {};
+
+    for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (lane % (qi/vdr));
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            if (row0 + r < (int) nrows_x) {
+                acc[r] += dot(vx, y + kby, kbx_offset + r*stride_row_x + kbx, kqs);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+        acc[r] = warp_reduce_sum<warp_size>(acc[r]);
+    }
+
+    if (lane < rows_per_warp && row0 + lane < (int) nrows_x) {
+        float result = acc[lane];
+        if constexpr (type == GGML_TYPE_NVFP4) {
+            if (x_scale) {
+                result *= x_scale[ids ? channel_x : 0];
+            }
+        } else {
+            GGML_UNUSED(x_scale);
+        }
+        dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + lane] = result;
+    }
+}
+
+template <ggml_type type>
+static void volta_mmvq_launch(
+        const void * vx, const void * vy, const int32_t * ids, const float * x_scale, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint3 sample_ratio, const uint32_t stride_sample_x,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const int nchannels_dst, const int nsamples_dst, cudaStream_t stream) {
+    constexpr int rows_per_warp = 2;
+    constexpr int warps = 4;
+    const int rows_per_block = warps * rows_per_warp;
+    const dim3 block_dims(32, warps, 1);
+    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, nchannels_dst, nsamples_dst);
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_volta<type, rows_per_warp>, launch_params,
+        vx, vy, ids, x_scale, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1284,6 +1377,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
+
+            if constexpr (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K) {
+                const bool volta = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+                const bool fused = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                   fusion.gate_scale != nullptr || fusion.shared_up != nullptr;
+                if (volta && !fused) {
+                    volta_mmvq_launch<type>(
+                        vx, vy, ids, (const float *) fusion.x_scale, dst, ncols_x, nrows_x, nchannels_y_fd,
+                        stride_row_x, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                        stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                        nchannels_dst, nsamples_dst, stream);
+                    return;
+                }
+            }
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
