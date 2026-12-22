@@ -1248,6 +1248,13 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 #endif
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // Mistral 5 Nano: 16 heads of 256 with one K/V head
+    for (int64_t kv : {256, 2048, 4096}) {
+        for (int64_t nb : {2, 4, 5, 70, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, kv, nb));
+        }
+    }
     std::default_random_engine rng(0);
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
