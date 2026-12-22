@@ -2003,6 +2003,19 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
         if (llama_model_has_decoder(model)) {
             tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
+            // LLAMA_WARMUP_UBATCH=1: also decode a full ubatch, so that the temporary buffers of the backends are allocated now
+            // and not at the first prompt
+            const char * env_ubatch = getenv("LLAMA_WARMUP_UBATCH");
+            if (env_ubatch != nullptr && atoi(env_ubatch) != 0) {
+                const size_t n_warmup = std::min({ llama_n_ubatch(lctx), llama_n_batch(lctx), llama_n_ctx_seq(lctx) });
+                std::vector<llama_token> tokens(n_warmup, tmp[0]);
+                common_batch batch_ubatch = common_batch_get_one(lctx, tokens);
+                std::vector<float> zeros_ubatch;
+                common_batch_set_zero_state(batch_ubatch, model, zeros_ubatch);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_ubatch.get());
+                llama_synchronize(lctx);
+                llama_memory_clear(llama_get_memory(lctx), true);
+            }
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
