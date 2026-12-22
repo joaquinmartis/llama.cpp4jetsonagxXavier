@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -367,6 +368,20 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
+        }
+
+        // LLAMA_DROP_FILE_CACHE=1: on devices that share the memory with the CPU (Jetson) the page cache of the model can take all
+        // free memory, and then the allocation of the compute buffers can fail
+        static const bool drop_cache = [] {
+            const char * env = getenv("LLAMA_DROP_FILE_CACHE");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        if (drop_cache) {
+            bool ok = true;
+            for (const auto & f : ml.files) {
+                ok = f->drop_cache() && ok;
+            }
+            LLAMA_LOG_INFO("%s: page cache of the model files %s\n", __func__, ok ? "dropped" : "could not be dropped");
         }
 
         return {0, model_ptr.release()};

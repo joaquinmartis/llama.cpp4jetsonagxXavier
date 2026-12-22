@@ -27,6 +27,9 @@ struct llama_file {
 
     int file_id() const; // fileno overload
 
+    // drop the cached pages of the file, returns false if this is not supported
+    bool drop_cache() const;
+
     void seek(size_t offset, int whence) const;
 
     void read_raw(void * ptr, size_t len);

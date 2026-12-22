@@ -16,12 +16,14 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 //
@@ -670,6 +672,13 @@ llama_context::llama_context(
         }
     }
 
+    if (pipeline_parallel_lost) {
+        LLAMA_LOG_WARN("%s: ******************************************************************************\n", __func__);
+        LLAMA_LOG_WARN("%s: PIPELINE PARALLELISM IS OFF: not enough memory for the compute buffers.\n", __func__);
+        LLAMA_LOG_WARN("%s: Prompt processing will be slower. Free some memory and load the model again.\n", __func__);
+        LLAMA_LOG_WARN("%s: ******************************************************************************\n", __func__);
+    }
+
     // registered last, so that a constructor that throws leaves no dangling child in the parent
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
@@ -1089,8 +1098,21 @@ void llama_context::sched_reserve() {
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
+                // with memory that is shared with the CPU the failure can be temporary, the system may still reclaim pages
+                LLAMA_LOG_WARN("%s: compute buffer allocation failed, trying again\n", __func__);
+                sched.reset();
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                sched_new({
+                    /*.max_nodes  =*/ max_nodes,
+                    /*.parallel   =*/ true,
+                    /*.op_offload =*/ cparams.op_offload,
+                });
+                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+            }
+            if (!gf && cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
+                pipeline_parallel_lost    = true;
                 sched_new({
                     /*.max_nodes  =*/ max_nodes,
                     /*.parallel   =*/ false,
