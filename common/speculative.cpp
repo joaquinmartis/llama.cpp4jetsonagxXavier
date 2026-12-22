@@ -2581,8 +2581,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         // the saved MTP memory must not miss the deferred tokens
+        // without the ones that the target memory does not have any more
         if (!deferred.empty()) {
-            const_cast<common_speculative_impl_draft_mtp *>(this)->deferred_flush(std::numeric_limits<llama_pos>::max());
+            const llama_pos pos_end = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id) + 1;
+            const_cast<common_speculative_impl_draft_mtp *>(this)->deferred_flush(pos_end);
         }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);

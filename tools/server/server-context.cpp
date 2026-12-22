@@ -1726,6 +1726,12 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                // complete the memory of the draft context while nobody waits: the prompt cache saves it later
+                if (spec && ctx_dft != nullptr) {
+                    std::vector<uint8_t> unused;
+                    common_speculative_get_state(spec.get(), id_slot, unused);
+                }
+
                 n_slot_release++;
                 queue_tasks.pop_deferred_tasks(id_slot);
             };
@@ -3072,9 +3078,10 @@ private:
         if (cur.snapshot_id == 0) {
             cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
+        // before the memory of the draft context, that can lack the last tokens until this call
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
