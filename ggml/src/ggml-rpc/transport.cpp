@@ -842,7 +842,12 @@ bool socket_t::impl::send_parts(const rpc_send_part * parts, size_t n_parts) {
     for (size_t j = 0; j < n_parts; j++) {
         total += parts[j].size;
     }
-    if (!use_rdma && n_parts <= MAX_PARTS && total <= MAX_CHUNK_SIZE) {
+    // off by default: with fewer packets, the messages of a token can stay below the size at which USB NCM sends without a delay
+    static const bool one_send = [] {
+        const char * env = getenv("GGML_RPC_ONE_SEND");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (one_send && !use_rdma && n_parts <= MAX_PARTS && total <= MAX_CHUNK_SIZE) {
         // TCP_NODELAY is set, so each send() would leave in a packet of its own
         struct iovec iov[MAX_PARTS];
         for (size_t j = 0; j < n_parts; j++) {
