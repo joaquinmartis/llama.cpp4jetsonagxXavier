@@ -987,6 +987,17 @@ static void ggml_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgra
     }
 }
 
+// GGML_SCHED_RPC_OPTIMIZE=1: a RPC backend cannot optimize its graph, let a local GPU backend do it
+// graph_optimize only orders the nodes and extends the lifetime of tensors, the server checks again what it can fuse.
+// meant for servers with the same type of backend as the local one
+static bool ggml_backend_sched_rpc_optimize() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_SCHED_RPC_OPTIMIZE");
+        return env != NULL && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // Backend device
 
 const char * ggml_backend_dev_name(ggml_backend_dev_t device) {
@@ -2007,7 +2018,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
-        ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+        ggml_backend_t backend = sched->backends[split->backend_id];
+        if (ggml_backend_sched_rpc_optimize() && backend->iface.graph_optimize == NULL && strncmp(ggml_backend_name(backend), "RPC", 3) == 0) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (sched->backends[b]->iface.graph_optimize != NULL) {
+                    backend = sched->backends[b];
+                    break;
+                }
+            }
+        }
+        ggml_backend_graph_optimize(backend, &split->graph, &opt_params);
     }
 
     const auto & alloc_deps = opt_state.alloc_deps;

@@ -50,6 +50,9 @@ struct rpc_tensor {
     char name[GGML_MAX_NAME];
 
     int32_t use_count;
+
+    // GRAPH_COMPUTE: id of the convert scratch of a node, 0 if none (see rpc_convert_scratch)
+    uint64_t extra;
 };
 
 static_assert(sizeof(rpc_tensor) % 8 == 0, "rpc_tensor size must be multiple of 8");
@@ -982,6 +985,7 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
     // Avoid sending uninitialized data over the wire
     memset(result.name, 0, sizeof(result.name));
     result.use_count = 0;
+    result.extra = 0;
 
     snprintf(result.name, GGML_MAX_NAME, "%s", tensor->name);
     return result;
@@ -1315,6 +1319,21 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
+// graph_optimize of the CUDA backend links a MUL and the scratch tensor for its converted rows with their extra fields
+// ([TAG_CONVERT_SCRATCH]). no node has the scratch as a source, so the graph has to carry the link
+static bool rpc_is_convert_scratch(const ggml_tensor * producer, const ggml_tensor * scratch) {
+    return producer->op == GGML_OP_MUL && scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 &&
+        scratch->view_src == nullptr && scratch->buffer != nullptr;
+}
+
+static ggml_tensor * rpc_convert_scratch(const ggml_tensor * tensor) {
+    if (tensor->op != GGML_OP_MUL || tensor->extra == nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * scratch = (ggml_tensor *) tensor->extra;
+    return rpc_is_convert_scratch(tensor, scratch) && scratch->extra == tensor ? scratch : nullptr;
+}
+
 // adds the tensor after its sources and view_src, so that the server can build the graph in one pass
 static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
     if (tensor == nullptr) {
@@ -1328,7 +1347,10 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
         add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
     }
     add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
+    ggml_tensor * scratch = rpc_convert_scratch(tensor);
+    add_tensor(scratch, cgraph, dispatcher, tensors, visited);
     rpc_tensor result = serialize_tensor(tensor, dispatcher);
+    result.extra = reinterpret_cast<uint64_t>(scratch);
     const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
     if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
         result.use_count = cgraph->use_counts[hash_pos];
@@ -1794,6 +1816,15 @@ bool rpc_server::deserialize_tensors(struct ggml_context * ctx, const rpc_tensor
         if (!found) {
             LOG_ERROR("[%s] tensor %u (id=%" PRIu64 ") references a tensor that was not sent before it\n", __func__, i, wire.id);
             return false;
+        }
+        ggml_tensor * scratch = nullptr;
+        if (!lookup(wire.extra, &scratch) || (scratch != nullptr && (!rpc_is_convert_scratch(result, scratch) || scratch->extra != nullptr))) {
+            LOG_ERROR("[%s] tensor %u (id=%" PRIu64 ") has an invalid convert scratch\n", __func__, i, wire.id);
+            return false;
+        }
+        if (scratch != nullptr) {
+            result->extra  = scratch;
+            scratch->extra = result;
         }
         result->view_offs = wire.view_offs;
         if (!rpc_check_view(result)) {
