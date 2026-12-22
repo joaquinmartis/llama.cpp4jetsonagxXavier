@@ -947,6 +947,16 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
         ggml_cuda_moe_weighted_reduction_match & match) {
+    // the fused sum uses fused multiply-adds, so its result differs from the separate ops in the last bits.
+    // GGML_CUDA_MOE_REDUCTION=0 disables it, to compare graphs that do not fuse the same layers
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_MOE_REDUCTION");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+
     // the experts, the products, the views and the sums are all F32 or all BF16, the router weights F32
     const ggml_tensor * first = cgraph->nodes[node_idx];
     if (first->op != GGML_OP_MUL || (first->type != GGML_TYPE_F32 && first->type != GGML_TYPE_BF16) || !ggml_is_contiguous(first)) {
