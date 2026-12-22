@@ -3215,6 +3215,13 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+void llama_kv_cache_context::limit_n_kv(uint32_t n_kv_max) {
+    GGML_ASSERT(ubatches.empty() && "only for a full-cache context");
+
+    n_kv      = std::min<uint32_t>(n_kv,      n_kv_max);
+    n_kv_rows = std::min<uint32_t>(n_kv_rows, n_kv_max);
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
