@@ -221,8 +221,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     auto * inp = build_inp_mem_hybrid();
     auto * ids = build_inp_out_ids();
-    auto * x = draft ? build_mtp(inp) : build_trunk(inp);
-    if (crop_before_nextn(ids)) {
+    auto * x = draft ? build_mtp(inp, ids) : build_trunk(inp);
+    if (!draft && crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
     res->t_h_nextn = x;
@@ -281,7 +281,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     return read(model.hc_head_read, model.output_norm, -1);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
+ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * ids) {
     const int il = hparams.n_layer();
     const auto & l = model.layers[il];
     ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
@@ -302,6 +302,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
+    if (crop_before_nextn(ids)) {
+        // this is the last layer: only the rows of the outputs need the experts, a prompt has none
+        residual = ggml_get_rows(ctx0, residual, ids);
+        x        = ggml_get_rows(ctx0, x,        ids);
+    }
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
     cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
