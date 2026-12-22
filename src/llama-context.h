@@ -323,6 +323,9 @@ private:
         }
     };
 
+    // the compute buffers for pipeline parallelism did not fit
+    bool pipeline_parallel_lost = false;
+
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 

@@ -669,6 +669,15 @@ int llama_file::file_id() const {
 #endif
 }
 
+bool llama_file::drop_cache() const {
+#ifdef __linux__
+    // only the pages that are clean and not mapped are dropped
+    return posix_fadvise(file_id(), 0, 0, POSIX_FADV_DONTNEED) == 0;
+#else
+    return false;
+#endif
+}
+
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
