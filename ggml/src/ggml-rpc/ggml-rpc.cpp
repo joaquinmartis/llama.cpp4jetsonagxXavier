@@ -2378,6 +2378,13 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     ggml_context * ctx = ctx_ptr.get();
     struct ggml_cgraph * graph = ggml_new_graph_custom(ctx, n_nodes, false);
     graph->n_nodes = n_nodes;
+    // a stored graph never changes, so the backend can recognize it without comparing its nodes
+    // the uid of the client is not used: another client can send a different graph with the same one
+    static const bool set_uid = [] {
+        const char * env = getenv("GGML_RPC_GRAPH_UID");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    graph->uid = uid != 0 && set_uid ? ggml_graph_next_uid() : 0;
 
     // the compute itself is asynchronous, so building the graph is the only server-side cost
     // observable here - the round trip is timed on the client
