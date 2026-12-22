@@ -1,6 +1,8 @@
 #include "mm-small-k.cuh"
 #include "convert.cuh"
 
+#include <cstdlib>
+
 // one thread per column n of dst: dst[n, m] = sum_k x[m, k] * y[n, k]
 template <typename T>
 static __global__ void mul_mat_small_k(
@@ -40,6 +42,11 @@ static void mul_mat_small_k_cuda(
 }
 
 bool ggml_cuda_should_use_mm_small_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    // for A/B runs with one binary, only the presence of the variable is checked
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_MM_SMALL_K") != nullptr;
+    if (disabled) {
+        return false;
+    }
     if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
         return false;
     }
