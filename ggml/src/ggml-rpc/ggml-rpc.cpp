@@ -1638,6 +1638,8 @@ public:
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
+        const char * env = getenv("GGML_RPC_ASYNC_SET");
+        async_set = this->backends.size() == 1 && env != nullptr && atoi(env) != 0;
         ggml_init_params params {
             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
             /*.mem_buffer =*/ NULL,
@@ -1690,6 +1692,7 @@ private:
         return buffers.find(buffer) != buffers.end() ? buffer : nullptr;
     }
     void sync_all_backends();
+    bool set_tensor_async(socket_ptr sock, ggml_tensor * tensor, uint64_t offset, size_t size, bool & queued);
     void comm_free_device(uint32_t dev_id);
     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
@@ -1731,6 +1734,21 @@ private:
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
+
+    // host memory of the SET_TENSOR data that is uploaded in order with the graphs, instead of waiting for them
+    struct upload_slot {
+        ggml_backend_buffer_ptr buffer;
+        ggml_backend_event_ptr  event;
+        bool                    in_use = false;
+    };
+    static constexpr size_t UPLOAD_SMALL_SIZE = 64*1024;
+    static constexpr size_t UPLOAD_MAX_SIZE   = 16*1024*1024;
+    std::array<upload_slot, 16> uploads_small;
+    std::array<upload_slot, 2>  uploads_large;
+    size_t next_small = 0;
+    size_t next_large = 0;
+    bool   async_set  = false;
+    upload_slot * get_upload_slot(size_t size);
     ggml_context_ptr req_ctx;
 };
 
@@ -2120,8 +2138,51 @@ ggml_tensor * rpc_server::deserialize_op(struct ggml_context * ctx, const rpc_te
     return result;
 }
 
+// the next slot of the ring, after its previous upload completed. nullptr if the device has no host memory or events
+rpc_server::upload_slot * rpc_server::get_upload_slot(size_t size) {
+    const bool small = size <= UPLOAD_SMALL_SIZE;
+    upload_slot & slot = small ? uploads_small[next_small++ % uploads_small.size()] : uploads_large[next_large++ % uploads_large.size()];
+    if (slot.in_use) {
+        ggml_backend_event_synchronize(slot.event.get());
+        slot.in_use = false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends[0]);
+    if (!slot.event) {
+        slot.event.reset(ggml_backend_event_new(dev));
+    }
+    if (!slot.buffer || ggml_backend_buffer_get_size(slot.buffer.get()) < size) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        slot.buffer.reset();
+        slot.buffer.reset(buft ? ggml_backend_buft_alloc_buffer(buft, small ? UPLOAD_SMALL_SIZE : size) : nullptr);
+    }
+    if (!slot.event || !slot.buffer) {
+        LOG_WARN("[%s] no host buffer or event, tensors are uploaded synchronously\n", __func__);
+        async_set = false;
+        return nullptr;
+    }
+    return &slot;
+}
+
+// receives the data while the backend computes and uploads it in the stream of the graphs, so the graphs queued before
+// still read the old data and the ones after it read the new data
+bool rpc_server::set_tensor_async(socket_ptr sock, ggml_tensor * tensor, uint64_t offset, size_t size, bool & queued) {
+    queued = false;
+    upload_slot * slot = get_upload_slot(size);
+    if (slot == nullptr) {
+        return true;
+    }
+    void * data = ggml_backend_buffer_get_base(slot->buffer.get());
+    if (!sock->recv_data(data, size)) {
+        return false;
+    }
+    ggml_backend_tensor_set_async(backends[0], tensor, data, offset, size);
+    ggml_backend_event_record(slot->event.get(), backends[0]);
+    slot->in_use = true;
+    queued = true;
+    return true;
+}
+
 bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
-    sync_all_backends();
     // | rpc_msg_set_tensor_req | data (size bytes) |
     rpc_msg_set_tensor_req request;
     if (input_size < sizeof(request) || !sock->recv_data(&request, sizeof(request))) {
@@ -2138,6 +2199,18 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
             rpc_log_format_size(size).c_str());
+
+    // only the data of the compute buffers, the weights are loaded before any graph
+    if (async_set && !stored_graphs[0].empty() && size > 0 && size <= UPLOAD_MAX_SIZE && !(cache_dir && cache_flag)) {
+        bool queued;
+        if (!set_tensor_async(sock, tensor, offset, size, queued)) {
+            return false;
+        }
+        if (queued) {
+            return true;
+        }
+    }
+    sync_all_backends();
 
     if (cache_dir && cache_flag) {
         // the whole data is needed to compute the hash
