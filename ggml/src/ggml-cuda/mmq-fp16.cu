@@ -2,8 +2,10 @@
 #include "common-context.cuh"
 #include "mmid.cuh"
 #include "mmq-fp16.cuh"
+#include "vecdotq.cuh"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -36,22 +38,14 @@ struct mmq_fp16_config {
     static_assert(size_t(ksplit*rowsplit*8*NTILE)*sizeof(float) <= size_t(NTILE*ld)*sizeof(half), "the results do not fit");
 };
 
-// index 0: up to 16 columns, index 1: up to 32
-template <int ktile, int i> struct mmq_fp16_config_of;
-template <> struct mmq_fp16_config_of<128, 0> { typedef mmq_fp16_config<16, 128, 2, 1, 2> type; };
-template <> struct mmq_fp16_config_of<128, 1> { typedef mmq_fp16_config<32, 128, 1, 2, 2> type; };
-template <> struct mmq_fp16_config_of< 64, 0> { typedef mmq_fp16_config<16,  64, 1, 1, 4> type; };
-template <> struct mmq_fp16_config_of< 64, 1> { typedef mmq_fp16_config<32,  64, 1, 1, 4> type; };
-template <> struct mmq_fp16_config_of< 32, 0> { typedef mmq_fp16_config<16,  32, 1, 1, 8> type; };
-template <> struct mmq_fp16_config_of< 32, 1> { typedef mmq_fp16_config<32,  32, 1, 1, 7> type; };
-
 // The 17 bytes of a block are in 2 aligned pieces of 16 bytes, both have at least one of its bytes.
 struct mxfp4_raw {
     uint4 lo, hi;
 };
 
-static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, const uint32_t offset, half * dst) {
-    // move the block to the start of v: v[0..4] = exponent and 16 bytes of data
+// q: the 16 bytes of data, returns the exponent byte
+static __device__ __forceinline__ int mxfp4_unpack(const mxfp4_raw & raw, const uint32_t offset, uint32_t * q) {
+    // move the block to the start of v
     uint32_t v[8] = { raw.lo.x, raw.lo.y, raw.lo.z, raw.lo.w, raw.hi.x, raw.hi.y, raw.hi.z, raw.hi.w };
 #pragma unroll
     for (int i = 0; i < 6; ++i) {
@@ -62,7 +56,17 @@ static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, c
         v[i] = offset & 4 ? v[i + 1] : v[i];
     }
     const uint32_t sh = 8*(offset & 3);
-    const int      e  = int((v[0] >> sh) & 0xFF) - 127;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // the data starts one byte after the exponent
+        q[i] = __funnelshift_r(__funnelshift_r(v[i], v[i + 1], sh), __funnelshift_r(v[i + 1], v[i + 2], sh), 8);
+    }
+    return int((v[0] >> sh) & 0xFF);
+}
+
+static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, const uint32_t offset, half * dst) {
+    uint32_t data[4];
+    const int e = mxfp4_unpack(raw, offset, data) - 127;
 
     // The low byte of the FP16 values 0, 0.5, 1, 1.5, 2, 3, 4, 6 is 0. The table has the high bytes with the exponent of the block added.
     // Exponents below -13 would need subnormal values: these weights are below 4e-4 and become 0.
@@ -76,8 +80,7 @@ static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, c
     uint32_t low[8], high[8]; // pairs of FP16 values from the low and from the high nibbles
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        // the data starts one byte after the exponent
-        const uint32_t q   = __funnelshift_r(__funnelshift_r(v[i], v[i + 1], sh), __funnelshift_r(v[i + 1], v[i + 2], sh), 8);
+        const uint32_t q   = data[i];
         const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -221,6 +224,155 @@ static __global__ void mul_mat_id_mxfp4_fp16(
     }
 }
 
+static constexpr int MMQ_FP16_DP4A_NTHREADS = NTILE;
+
+static constexpr size_t mmq_fp16_dp4a_nbytes_shared(const int width, const int ne00) {
+    return size_t(width)*(ne00 + ne00/QK_MXFP4*sizeof(float));
+}
+
+// For tiles with few columns: a CUDA block multiplies NTILE rows of one expert with up to width <= COLS columns.
+// The columns are quantized to 8 bits once per CUDA block, with one scale per 32 values like in Q8_1.
+// The MXFP4 blocks of a row are spread over up to 32 threads that add their sums at the end of the row.
+template <int COLS>
+__launch_bounds__(MMQ_FP16_DP4A_NTHREADS, COLS <= 4 ? 7 : 5) // registers
+static __global__ void mul_mat_id_mxfp4_dp4a(
+        const char * __restrict__ x, const half * __restrict__ y, const float * __restrict__ y_scale,
+        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        float * __restrict__ dst, const int ne00, const int64_t nb01, const int64_t nb02, const int64_t stride_dst, const int width) {
+    const ggml_cuda_mm_id_tile_spec ts = tile_spec[blockIdx.y];
+    const int ncols = ts.col_high - ts.col_low;
+    if (ncols == 0) {
+        return;
+    }
+
+    extern __shared__ __align__(16) char data_mmq_fp16_dp4a[];
+    const int nb = ne00/QK_MXFP4;
+    int4  * yq = (int4  *) data_mmq_fp16_dp4a; // [width][2][nb]: the first and the last 16 values of each group of 32
+    float * yd = (float *) (yq + width*2*nb);  // [width][nb]
+
+    const int tid = threadIdx.x;
+    for (int l = tid; l < ncols*nb; l += MMQ_FP16_DP4A_NTHREADS) {
+        const int      c = l/nb;
+        const int      g = l % nb;
+        const half2  * s = (const half2 *) (y + int64_t(ids_src1[ts.col_low + c])*ne00 + g*QK_MXFP4);
+        float2 v[QK_MXFP4/2];
+        float  m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QK_MXFP4/2; ++i) {
+            v[i] = __half22float2(s[i]);
+            m    = fmaxf(m, fmaxf(fabsf(v[i].x), fabsf(v[i].y)));
+        }
+        const float d  = m/127.0f;
+        const float id = m > 0.0f ? 127.0f/m : 0.0f;
+        int w[QK_MXFP4/4];
+#pragma unroll
+        for (int i = 0; i < QK_MXFP4/4; ++i) {
+            const uint32_t a0 = __float2int_rn(v[2*i + 0].x*id) & 0xFF;
+            const uint32_t a1 = __float2int_rn(v[2*i + 0].y*id) & 0xFF;
+            const uint32_t a2 = __float2int_rn(v[2*i + 1].x*id) & 0xFF;
+            const uint32_t a3 = __float2int_rn(v[2*i + 1].y*id) & 0xFF;
+            w[i] = int(a0 | (a1 << 8) | (a2 << 16) | (a3 << 24));
+        }
+        yq[(2*c + 0)*nb + g] = make_int4(w[0], w[1], w[2], w[3]);
+        yq[(2*c + 1)*nb + g] = make_int4(w[4], w[5], w[6], w[7]);
+        yd[c*nb + g]         = d;
+    }
+    __syncthreads();
+
+    // nlanes threads share a row, each has nper of its blocks. A warp has 32 rows, 32/nlanes at a time.
+    const int nlanes = min(32, nb & -nb);
+    const int nper   = nb/nlanes;
+    const int lane   = tid % 32;
+    const int part   = lane % nlanes;
+    const int row0   = blockIdx.x*NTILE;
+    const int row1   = (tid/32)*32 + lane/nlanes;
+    const char * x0  = x + ts.expert*nb02 + (row0 + row1)*nb01 + part*sizeof(block_mxfp4);
+
+    constexpr int DEPTH = 2; // nb is a multiple of 4
+    mxfp4_raw next[DEPTH];
+    uint32_t  next_offset[DEPTH];
+    int load_row = 0;
+    int load_p   = 0;
+    const auto load = [&]() {
+#pragma unroll
+        for (int i = 0; i < DEPTH; ++i) {
+            const uintptr_t p = (uintptr_t) (x0 + load_row*nb01 + load_p*nlanes*sizeof(block_mxfp4));
+            const uint4   * a = (const uint4 *) (p & ~(uintptr_t) 15);
+            next[i].lo     = __ldg(a);
+            next[i].hi     = __ldg(a + 1);
+            next_offset[i] = p & 15;
+            if (++load_p == nper) {
+                load_p    = 0;
+                load_row += 32/nlanes;
+            }
+        }
+    };
+
+    float sum[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        sum[c] = 0.0f;
+    }
+
+    load();
+    int row = 0;
+    int p   = 0;
+    for (int step = 0; step < nb; step += DEPTH) {
+        mxfp4_raw raw[DEPTH];
+        uint32_t  offset[DEPTH];
+#pragma unroll
+        for (int i = 0; i < DEPTH; ++i) {
+            raw[i]    = next[i];
+            offset[i] = next_offset[i];
+        }
+        if (step + DEPTH < nb) {
+            load();
+        }
+#pragma unroll
+        for (int i = 0; i < DEPTH; ++i) {
+            uint32_t q[4];
+            const float dx = ggml_cuda_e8m0_to_fp32(mxfp4_unpack(raw[i], offset[i], q))*0.5f; // the values of the table are doubled
+            const int2  v0 = get_int_from_table_16(q[0], kvalues_mxfp4);
+            const int2  v1 = get_int_from_table_16(q[1], kvalues_mxfp4);
+            const int2  v2 = get_int_from_table_16(q[2], kvalues_mxfp4);
+            const int2  v3 = get_int_from_table_16(q[3], kvalues_mxfp4);
+            const int   g  = p*nlanes + part;
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                if (c < ncols) {
+                    const int4 y0 = yq[(2*c + 0)*nb + g];
+                    const int4 y1 = yq[(2*c + 1)*nb + g];
+                    int sumi = ggml_cuda_dp4a(v0.x, y0.x, 0);
+                    sumi = ggml_cuda_dp4a(v1.x, y0.y, sumi);
+                    sumi = ggml_cuda_dp4a(v2.x, y0.z, sumi);
+                    sumi = ggml_cuda_dp4a(v3.x, y0.w, sumi);
+                    sumi = ggml_cuda_dp4a(v0.y, y1.x, sumi);
+                    sumi = ggml_cuda_dp4a(v1.y, y1.y, sumi);
+                    sumi = ggml_cuda_dp4a(v2.y, y1.z, sumi);
+                    sumi = ggml_cuda_dp4a(v3.y, y1.w, sumi);
+                    sum[c] += dx*yd[c*nb + g]*float(sumi);
+                }
+            }
+            if (++p == nper) {
+#pragma unroll
+                for (int c = 0; c < COLS; ++c) {
+                    if (c < ncols) {
+                        for (int d = nlanes/2; d > 0; d /= 2) {
+                            sum[c] += __shfl_xor_sync(0xFFFFFFFF, sum[c], d, 32);
+                        }
+                        if (part == 0) {
+                            dst[ids_dst[ts.col_low + c]*stride_dst + row0 + row1 + row] = sum[c]*y_scale[ids_src1[ts.col_low + c]];
+                        }
+                        sum[c] = 0.0f;
+                    }
+                }
+                p    = 0;
+                row += 32/nlanes;
+            }
+        }
+    }
+}
+
 static constexpr int MMQ_FP16_Y_NTHREADS = 256;
 static constexpr int MMQ_FP16_Y_NVAL     = 16; // values per thread
 
@@ -285,6 +437,140 @@ static int mmq_fp16_env() {
     return value;
 }
 
+typedef void (*mmq_fp16_launch_t)(
+        const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
+        const ggml_cuda_mm_id_tile_spec * tile_spec, int n_tiles, int width, ggml_tensor * dst, cudaStream_t stream);
+
+template <typename C>
+static void launch_mul_mat_id_mxfp4_fp16(
+        const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
+        const ggml_cuda_mm_id_tile_spec * tile_spec, const int n_tiles, const int width, ggml_tensor * dst, cudaStream_t stream) {
+    GGML_ASSERT(width <= C::rows);
+    const dim3 block_nums(src0->ne[1]/NTILE, n_tiles, 1);
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_id_mxfp4_fp16<C>, C::nbytes_shared);
+    mul_mat_id_mxfp4_fp16<C><<<block_nums, C::nthreads, C::nbytes_shared, stream>>>(
+        (const char *) src0->data, y, y_scale, ids_src1, ids_dst, tile_spec, (float *) dst->data,
+        src0->ne[0], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int COLS>
+static void launch_mul_mat_id_mxfp4_dp4a(
+        const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
+        const ggml_cuda_mm_id_tile_spec * tile_spec, const int n_tiles, const int width, ggml_tensor * dst, cudaStream_t stream) {
+    GGML_ASSERT(width <= COLS);
+    const dim3 block_nums(src0->ne[1]/NTILE, n_tiles, 1);
+    const size_t nbytes_shared = mmq_fp16_dp4a_nbytes_shared(width, src0->ne[0]);
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_id_mxfp4_dp4a<COLS>, mmq_fp16_dp4a_nbytes_shared(COLS, MMQ_FP16_Y_NTHREADS*MMQ_FP16_Y_NVAL));
+    mul_mat_id_mxfp4_dp4a<COLS><<<block_nums, MMQ_FP16_DP4A_NTHREADS, nbytes_shared, stream>>>(
+        (const char *) src0->data, y, y_scale, ids_src1, ids_dst, tile_spec, (float *) dst->data,
+        src0->ne[0], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float), width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// The kernels for tiles of more than 8 columns. split: number of groups of 4 warps that share the K of a step (width 16) or the columns.
+static const struct {
+    int width, ktile, split;
+    mmq_fp16_launch_t launch;
+} mmq_fp16_kernels[] = {
+    { 16,  32, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16,  32, 1, 1, 8>> },
+    { 16,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16,  64, 1, 1, 4>> },
+    { 16,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16,  64, 2, 1, 3>> },
+    { 16, 128, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16, 128, 2, 1, 2>> },
+    { 32,  32, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32,  32, 1, 1, 7>> },
+    { 32,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32,  64, 1, 1, 4>> },
+    { 32,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32,  64, 1, 2, 3>> },
+    { 32, 128, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32, 128, 1, 2, 2>> },
+    { 48,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<48,  64, 1, 1, 3>> },
+    { 48,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<48,  64, 1, 2, 2>> },
+    { 64,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<64,  64, 1, 1, 2>> },
+    { 64,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<64,  64, 1, 2, 2>> },
+};
+
+struct mmq_fp16_tiles {
+    int n = 0;
+    int width[MM_IDS_MAX_WIDTHS]; // ascending
+    mmq_fp16_launch_t launch[MM_IDS_MAX_WIDTHS];
+
+    bool add(const int w, const int ktile, const int split) {
+        if (n == MM_IDS_MAX_WIDTHS || w < 1 || (n > 0 && w <= width[n - 1])) {
+            return false;
+        }
+        mmq_fp16_launch_t f = nullptr;
+        if (ktile == 0) {
+            f = w <= 4 ? launch_mul_mat_id_mxfp4_dp4a<4> : w <= 8 ? launch_mul_mat_id_mxfp4_dp4a<8> : nullptr;
+        }
+        for (const auto & k : mmq_fp16_kernels) {
+            if (k.width == w && k.ktile == ktile && k.split == split) {
+                f = k.launch;
+            }
+        }
+        if (f == nullptr) {
+            return false;
+        }
+        width [n] = w;
+        launch[n] = f;
+        ++n;
+        return true;
+    }
+
+    // comma separated list of columns:ktile[:split]
+    bool parse(const char * s) {
+        n = 0;
+        while (true) {
+            int w = 0, ktile = 0, split = 0, len = 0;
+            if (sscanf(s, "%d:%d%n", &w, &ktile, &len) != 2) {
+                return false;
+            }
+            s += len;
+            if (*s == ':') {
+                if (sscanf(s, ":%d%n", &split, &len) != 1) {
+                    return false;
+                }
+                s += len;
+            } else {
+                split = ktile == 128 ? 2 : 1;
+            }
+            if (!add(w, ktile, split)) {
+                return false;
+            }
+            if (*s == '\0') {
+                return true;
+            }
+            if (*s++ != ',') {
+                return false;
+            }
+        }
+    }
+};
+
+// GGML_CUDA_VOLTA_MMQ_FP16_TILES: the tiles of an expert as list of columns:ktile[:split], for example 4:0,16:64,32:64,64:64:2.
+// The columns of an expert are divided into tiles of the widest entry and one tile of the smallest entry that holds the rest.
+// ktile is 0 for DP4A (up to 8 columns), otherwise see mmq_fp16_kernels. The default is 16:k,32:k with the k of GGML_CUDA_VOLTA_MMQ_FP16.
+// GGML_CUDA_VOLTA_MMQ_FP16_TILES_UP (more rows than K) and GGML_CUDA_VOLTA_MMQ_FP16_TILES_DOWN are only for one shape.
+// They are read for each operation, so that test-backend-ops can compare values without loading the weights again.
+static mmq_fp16_tiles mmq_fp16_get_tiles(const ggml_tensor * src0) {
+    mmq_fp16_tiles tiles;
+    const char * env = getenv(src0->ne[1] > src0->ne[0] ? "GGML_CUDA_VOLTA_MMQ_FP16_TILES_UP" : "GGML_CUDA_VOLTA_MMQ_FP16_TILES_DOWN");
+    if (env == nullptr || *env == '\0') {
+        env = getenv("GGML_CUDA_VOLTA_MMQ_FP16_TILES");
+    }
+    if (env != nullptr && *env != '\0') {
+        if (tiles.parse(env)) {
+            return tiles;
+        }
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("%s: bad list of tiles '%s', using the default\n", __func__, env);
+            warned = true;
+        }
+    }
+    const int ktile = std::abs(mmq_fp16_env());
+    tiles.n = 0;
+    GGML_ASSERT(tiles.add(16, ktile, ktile == 128 ? 2 : 1) && tiles.add(32, ktile, ktile == 128 ? 2 : 1));
+    return tiles;
+}
+
 bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     const int env = mmq_fp16_env();
     if (env == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA || (env > 0 && cc >= GGML_CUDA_CC_TURING)) {
@@ -297,21 +583,6 @@ bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor *
         src1->ne[1]*src1->ne[2] <= 65535*(int64_t) 16 && src1->ne[2] <= 65535 &&
         (uintptr_t) src1->data % 16 == 0 && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && dst->nb[2] == dst->ne[1]*dst->nb[1] &&
         ids->ne[1] > 32 && ids->ne[0]*ids->ne[1] > 2*src0->ne[2]; // MMVQ and MMQ are for few columns per expert
-}
-
-template <typename C>
-static void launch_mul_mat_id_mxfp4_fp16(
-        const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
-        const ggml_cuda_mm_id_tile_spec * tile_spec, const int n_tiles, ggml_tensor * dst, cudaStream_t stream) {
-    if (n_tiles == 0) {
-        return;
-    }
-    const dim3 block_nums(src0->ne[1]/NTILE, n_tiles, 1);
-    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_id_mxfp4_fp16<C>, C::nbytes_shared);
-    mul_mat_id_mxfp4_fp16<C><<<block_nums, C::nthreads, C::nbytes_shared, stream>>>(
-        (const char *) src0->data, y, y_scale, ids_src1, ids_dst, tile_spec, (float *) dst->data,
-        src0->ne[0], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
@@ -329,10 +600,12 @@ void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tenso
         (const char *) src1->data, y.get(), y_scale.get(), src1->ne[0], src1->ne[1], src1->nb[1], src1->nb[2]);
     CUDA_CHECK(cudaGetLastError());
 
-    // one tile per expert, then tiles of up to 16 and 32 columns
+    // one tile per expert, then the tiles for the kernels
+    const mmq_fp16_tiles kernels = mmq_fp16_get_tiles(src0);
     ggml_cuda_mm_ids_widths widths;
-    widths.add(16, n_experts, ne_get_rows);
-    widths.add(32, n_experts, ne_get_rows);
+    for (int i = 0; i < kernels.n; ++i) {
+        widths.add(kernels.width[i], n_experts, ne_get_rows);
+    }
 
     const int n_tiles_experts = ggml_cuda_mm_ids_n_tiles(n_experts, ne_get_rows, ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
@@ -347,26 +620,12 @@ void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tenso
     ggml_cuda_launch_mm_ids_split(tiles_experts.get(), n_tiles_experts, widths, tiles.get(), counts.get(), stream);
     CUDA_CHECK(cudaGetLastError());
 
-    const auto launch = [&](auto config, const int i) {
-        launch_mul_mat_id_mxfp4_fp16<decltype(config)>(src0, y.get(), y_scale.get(), ids_src1.get(), ids_dst.get(),
-            tiles.get() + widths.offset[i], widths.size[i], dst, stream);
-    };
     // the wide tiles take longer, so they go first
-    switch (std::abs(mmq_fp16_env())) {
-        case  32:
-            launch(mmq_fp16_config_of< 32, 1>::type(), 1);
-            launch(mmq_fp16_config_of< 32, 0>::type(), 0);
-            break;
-        case  64:
-            launch(mmq_fp16_config_of< 64, 1>::type(), 1);
-            launch(mmq_fp16_config_of< 64, 0>::type(), 0);
-            break;
-        case 128:
-            launch(mmq_fp16_config_of<128, 1>::type(), 1);
-            launch(mmq_fp16_config_of<128, 0>::type(), 0);
-            break;
-        default:
-            GGML_ABORT("fatal error");
+    for (int i = kernels.n - 1; i >= 0; --i) {
+        if (widths.size[i] > 0) {
+            kernels.launch[i](src0, y.get(), y_scale.get(), ids_src1.get(), ids_dst.get(),
+                tiles.get() + widths.offset[i], widths.size[i], kernels.width[i], dst, stream);
+        }
     }
 }
 

@@ -1524,39 +1524,75 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
         mem += tensor_op_size(ggml_graph_node(gf, i));
     }
 
-    // run
-    int64_t total_time_us = 0;
-    int64_t total_mem = 0;
-    int total_runs = 0;
-    do {
-        int64_t start_time = ggml_time_us();
-        ggml_status status = ggml_backend_graph_compute(backend, gf);
-        if (status != GGML_STATUS_SUCCESS) {
-            fprintf(stderr, "%s: ggml_backend_graph_compute failed. status=%s \n", __func__, ggml_status_to_string(status));
-            return false;
+    // GGML_TEST_PERF_ENV="NAME=a;b;c": compare values of an environment variable that the backend reads for each op, with the same tensors
+    const char * env_list = getenv("GGML_TEST_PERF_ENV");
+    const char * env_ms   = getenv("GGML_TEST_PERF_MS"); // minimum time per value
+    std::string env_name;
+    std::vector<std::string> env_values;
+    if (env_list != nullptr && strchr(env_list, '=') != nullptr) {
+        env_name = std::string(env_list, strchr(env_list, '=') - env_list);
+        std::istringstream in(strchr(env_list, '=') + 1);
+        for (std::string v; std::getline(in, v, ';'); ) {
+            env_values.push_back(v);
         }
-        int64_t end_time = ggml_time_us();
+    }
+    const size_t  n_values    = std::max<size_t>(env_values.size(), 1);
+    const int     n_rounds    = env_values.empty() ? 1 : 2; // the second one in reverse order
+    const int64_t min_time_us = int64_t(env_ms != nullptr ? std::max(atoi(env_ms), 1) : 1000)*1000/n_rounds;
 
-        total_time_us += end_time - start_time;
-        total_mem += mem;
-        total_runs += n_runs;
+    // run
+    std::vector<int64_t> total_time_us(n_values, 0);
+    std::vector<int64_t> total_mem    (n_values, 0);
+    std::vector<int>     total_runs   (n_values, 0);
+    for (int round = 0; round < n_rounds; round++) {
+        for (size_t j = 0; j < n_values; j++) {
+            const size_t i = round == 0 ? j : n_values - 1 - j;
+            if (!env_values.empty()) {
+#ifdef _WIN32
+                _putenv_s(env_name.c_str(), env_values[i].c_str());
+#else
+                setenv(env_name.c_str(), env_values[i].c_str(), 1);
+#endif
+                if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { // warmup
+                    return false;
+                }
+            }
+            int64_t time_us = 0;
+            do {
+                int64_t start_time = ggml_time_us();
+                ggml_status status = ggml_backend_graph_compute(backend, gf);
+                if (status != GGML_STATUS_SUCCESS) {
+                    fprintf(stderr, "%s: ggml_backend_graph_compute failed. status=%s \n", __func__, ggml_status_to_string(status));
+                    return false;
+                }
+                int64_t end_time = ggml_time_us();
 
-        // re-draw any data-dependent inputs (expert ids) outside the timed region
-        reinit_perf_iter(ctx.get());
-    } while (total_time_us < 1000*1000); // run for at least 1 second
+                time_us       += end_time - start_time;
+                total_mem [i] += mem;
+                total_runs[i] += n_runs;
 
-    // Create test result
-    double avg_time_us      = (double) total_time_us / total_runs;
-    double calculated_flops = (op_flops(out) > 0) ? (op_flops(out) * total_runs) / (total_time_us / 1e6) : 0.0;
-    double calculated_bandwidth =
-        (op_flops(out) == 0) ? total_mem / (total_time_us / 1e6) / 1024.0 / 1024.0 / 1024.0 : 0.0;
-    size_t calculated_memory_kb = op_size(out) / 1024;
+                // re-draw any data-dependent inputs (expert ids) outside the timed region
+                reinit_perf_iter(ctx.get());
+            } while (time_us < min_time_us);
+            total_time_us[i] += time_us;
+        }
+    }
 
-    test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", true, true, "", avg_time_us,
-                       calculated_flops, calculated_bandwidth, calculated_memory_kb, total_runs);
+    // Create test results
+    for (size_t i = 0; i < n_values; i++) {
+        double avg_time_us      = (double) total_time_us[i] / total_runs[i];
+        double calculated_flops = (op_flops(out) > 0) ? (op_flops(out) * total_runs[i]) / (total_time_us[i] / 1e6) : 0.0;
+        double calculated_bandwidth =
+            (op_flops(out) == 0) ? total_mem[i] / (total_time_us[i] / 1e6) / 1024.0 / 1024.0 / 1024.0 : 0.0;
+        size_t calculated_memory_kb = op_size(out) / 1024;
 
-    if (output_printer) {
-        output_printer->print_test_result(result);
+        const std::string v = env_values.empty() ? vars() : vars() + ",env=" + env_values[i];
+        test_result result(ggml_backend_name(backend), current_op_name, v, "perf", true, true, "", avg_time_us,
+                           calculated_flops, calculated_bandwidth, calculated_memory_kb, total_runs[i]);
+
+        if (output_printer) {
+            output_printer->print_test_result(result);
+        }
     }
 
     return true;

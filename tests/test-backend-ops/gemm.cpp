@@ -1,5 +1,7 @@
 #include "common.h"
 
+#include "ggml-cpp.h"
+
 #include <sstream>
 #include <fstream>
 #include <algorithm>
@@ -643,7 +645,24 @@ struct test_mul_mat_id_capture : public test_mul_mat_id {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        test_mul_mat_id::initialize_tensors(ctx);
+        // all experts have the same weights: random values for all of them take much longer than the measurement
+        ggml_tensor * as = ggml_get_tensor(ctx, "as");
+        {
+            ggml_init_params params = { /*.mem_size =*/ ggml_tensor_overhead() + as->nb[2] + 256, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false };
+            ggml_context_ptr ctx_expert(ggml_init(params));
+            ggml_tensor * expert = ggml_new_tensor_2d(ctx_expert.get(), as->type, as->ne[0], as->ne[1]);
+            std::vector<float> values(ggml_nelements(expert));
+            std::mt19937 rng(1234);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            for (float & v : values) {
+                v = dist(rng);
+            }
+            ggml_quantize_chunk(as->type, values.data(), expert->data, 0, as->ne[1], as->ne[0], nullptr);
+            for (int64_t i = 0; i < as->ne[2]; i++) {
+                ggml_backend_tensor_set(as, expert->data, i*as->nb[2], as->nb[2]);
+            }
+        }
+        init_tensor_uniform(ggml_get_tensor(ctx, "b"));
         ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
         std::mt19937 rng(42);
         std::vector<int> left = count;
@@ -700,6 +719,9 @@ static void add_moe_capture_tests(std::vector<std::unique_ptr<test_case>> & test
             count.push_back(c);
         }
         GGML_ASSERT((int) count.size() == n_mats && sep == ":");
+        if (const char * env_m = getenv("GGML_TEST_MOE_CAPTURE_M")) { // fewer rows, to get the time that does not depend on them
+            m = std::max(atoi(env_m), 1);
+        }
         const bool bcast = name.find("_down") == std::string::npos; // up and gate have the same input for all experts of a token
         test_cases.emplace_back(new test_mul_mat_id_capture(GGML_TYPE_MXFP4, n_used, bcast, m, n, k, i_line + 1, count));
     }
@@ -2081,6 +2103,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int skew : {8, 20}) {
             test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 10, true,  256, n, 768, skew));
             test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 48, 10, false, 100, n, 768, skew));
+            test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 48, 10, false, 128, n, 4096, skew));
         }
         test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 256, n, 768, 0, false, true));
     }
