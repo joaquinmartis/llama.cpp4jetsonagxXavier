@@ -1,5 +1,7 @@
 #include "common.h"
 
+#include <sstream>
+#include <fstream>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -627,6 +629,81 @@ struct test_mul_mat_id_skew : public test_mul_mat_id {
         GGML_UNUSED(ctx); // keep the ids, all runs have the same tiles
     }
 };
+
+// MUL_MAT_ID with the columns per expert of a line of a GGML_CUDA_MOE_CAPTURE file
+struct test_mul_mat_id_capture : public test_mul_mat_id {
+    const int line;
+    const std::vector<int> count;
+
+    test_mul_mat_id_capture(ggml_type type_a, int n_used, bool b, int64_t m, int64_t n, int64_t k, int line, const std::vector<int> & count)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, count.size(), n_used, b, m, n, k), line(line), count(count) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + "," + VAR_TO_STR(line);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::mt19937 rng(42);
+        std::vector<int> left = count;
+        std::vector<int32_t> order(n_mats);
+        for (int i = 0; i < n_mats; i++) {
+            order[i] = i;
+        }
+        // every token takes the experts with the most columns left, that always gives different experts per token
+        std::vector<std::vector<int32_t>> rows(n);
+        for (auto & row : rows) {
+            std::shuffle(order.begin(), order.end(), rng);
+            std::stable_sort(order.begin(), order.end(), [&](int32_t x, int32_t y) { return left[x] > left[y]; });
+            row = order;
+            for (int i = 0; i < n_used; i++) {
+                GGML_ASSERT(left[order[i]] > 0);
+                left[order[i]]--;
+            }
+        }
+        std::shuffle(rows.begin(), rows.end(), rng);
+        for (int64_t r = 0; r < n; r++) {
+            ggml_backend_tensor_set(ids, rows[r].data(), r*ids->nb[1], n_mats*sizeof(int32_t));
+        }
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        GGML_UNUSED(ctx); // keep the ids
+    }
+};
+
+// GGML_TEST_MOE_CAPTURE=<file>: up to GGML_TEST_MOE_CAPTURE_N (default 12) lines of the file, spread evenly
+static void add_moe_capture_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    const char * path = getenv("GGML_TEST_MOE_CAPTURE");
+    if (path == nullptr) {
+        return;
+    }
+    std::ifstream file(path);
+    std::vector<std::string> lines;
+    for (std::string l; std::getline(file, l); ) {
+        lines.push_back(l);
+    }
+    const char * env_n = getenv("GGML_TEST_MOE_CAPTURE_N");
+    const size_t n_max = std::min<size_t>(env_n ? std::max(atoi(env_n), 1) : 12, lines.size());
+    for (size_t i = 0; i < n_max; i++) {
+        // up and down alternate in the file, so take pairs of lines
+        const size_t i_line = n_max == lines.size() ? i : std::min((i/2)*(2*lines.size()/n_max)/2*2 + i % 2, lines.size() - 1);
+        std::istringstream in(lines[i_line]);
+        std::string name, sep;
+        int64_t m, k;
+        int n_mats, n_used, n;
+        float xmax, xrow;
+        in >> name >> m >> k >> n_mats >> n_used >> n >> xmax >> xrow >> sep;
+        std::vector<int> count;
+        for (int c; in >> c; ) {
+            count.push_back(c);
+        }
+        GGML_ASSERT((int) count.size() == n_mats && sep == ":");
+        const bool bcast = name.find("_down") == std::string::npos; // up and gate have the same input for all experts of a token
+        test_cases.emplace_back(new test_mul_mat_id_capture(GGML_TYPE_MXFP4, n_used, bcast, m, n, k, i_line + 1, count));
+    }
+}
 
 // MUL_MAT_ID with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_id_compute_type : public test_mul_mat_id {
@@ -2094,6 +2171,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, n,  768)); // up
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, n, 4096)); // down
     }
+    add_moe_capture_tests(test_cases);
     // with real text some experts are used much more than others
     for (int skew : {0, 8, 16}) {
         test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, 512,  768, skew)); // up
