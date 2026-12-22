@@ -4,6 +4,7 @@
 #include "concat.cuh"
 
 #include <stdint.h>
+#include <cstdlib>
 
 // contiguous kernels
 template <typename T, int dim>
@@ -254,6 +255,90 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// dim 0 with a transposed src1 of 4-byte elements: the next element of a dst row is a full src1 row away.
+// Each thread copies 8 dst rows at once, so it uses the 32 consecutive bytes that a memory access reads anyway.
+// tiled = false: a block copies 8 complete rows, tiled = true: it copies 32 elements of 64 rows and touches fewer pages
+template <bool tiled>
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_transposed_src1(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+           int64_t   ne00,
+          uint64_t   nb00,
+          uint64_t   nb01,
+          uint64_t   nb10,
+           int64_t   ne0,
+           int64_t   ne1,
+          uint64_t   nb1) {
+    const int64_t i1 = tiled ? (int64_t) blockIdx.y*64 + threadIdx.x/32*8 : (int64_t) blockIdx.y*8;
+
+    ggml_cuda_pdl_sync();
+    if (i1 >= ne1) {
+        return;
+    }
+
+    const int n_rows = (int) (ne1 - i1 < 8 ? ne1 - i1 : 8);
+
+    char * y = dst + i1*nb1;
+
+    int64_t i0 = tiled ? (int64_t) blockIdx.x*32 + threadIdx.x%32 : (int64_t) threadIdx.x;
+    for (; i0 < ne0; i0 += tiled ? ne0 : (int64_t) blockDim.x) {
+        if (i0 < ne00) {
+            const char * x = src0 + i1*nb01 + i0*nb00;
+            for (int j = 0; j < n_rows; ++j) {
+                ((uint32_t *) (y + j*nb1))[i0] = *(const uint32_t *) (x + j*nb01);
+            }
+            continue;
+        }
+
+        const uint32_t * x = (const uint32_t *) (src1 + (i0 - ne00)*nb10) + i1;
+        if (n_rows == 8) {
+            const uint4 a = ((const uint4 *) x)[0];
+            const uint4 b = ((const uint4 *) x)[1];
+            ((uint32_t *) (y + 0*nb1))[i0] = a.x;
+            ((uint32_t *) (y + 1*nb1))[i0] = a.y;
+            ((uint32_t *) (y + 2*nb1))[i0] = a.z;
+            ((uint32_t *) (y + 3*nb1))[i0] = a.w;
+            ((uint32_t *) (y + 4*nb1))[i0] = b.x;
+            ((uint32_t *) (y + 5*nb1))[i0] = b.y;
+            ((uint32_t *) (y + 6*nb1))[i0] = b.z;
+            ((uint32_t *) (y + 7*nb1))[i0] = b.w;
+        } else {
+            for (int j = 0; j < n_rows; ++j) {
+                ((uint32_t *) (y + j*nb1))[i0] = x[j];
+            }
+        }
+    }
+}
+
+// GGML_CUDA_CONCAT_TRANSPOSED: 0 = generic kernel (default), 1 = complete rows, 2 = tiles
+// only useful if the L2 cache or the TLB cannot hold a column of src1, f.ex. on Xavier: other GPUs can be slower
+// returns false if it is off or the tensors do not have the layout that the kernel needs
+static bool concat_transposed_src1_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    static const int mode = []() {
+        const char * env = getenv("GGML_CUDA_CONCAT_TRANSPOSED");
+        return env ? atoi(env) : 0;
+    }();
+
+    // the short rows have the flat kernel, the uint4 reads need the alignment
+    if ((mode != 1 && mode != 2) || dim != 0 || ggml_type_size(dst->type) != 4 || dst->nb[0] != 4 ||
+            dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            src1->nb[1] != 4 || src1->nb[0] < (size_t) src1->ne[1]*4 || dst->ne[1] > 8*65535 ||
+            ((uintptr_t) src1->data | src1->nb[0]) % sizeof(uint4) != 0) {
+        return false;
+    }
+
+    const dim3 grid = mode == 2 ? dim3((dst->ne[0] + 31)/32, (dst->ne[1] + 63)/64) : dim3(1, (dst->ne[1] + 7)/8);
+    const auto kernel = mode == 2 ? concat_transposed_src1<true> : concat_transposed_src1<false>;
+
+    kernel<<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+        (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+        src0->ne[0], src0->nb[0], src0->nb[1], src1->nb[0], dst->ne[0], dst->ne[1], dst->nb[1]);
+
+    return true;
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
@@ -264,7 +349,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
-    } else {
+    } else if (!concat_transposed_src1_cuda(src0, src1, dst, dim, stream)) {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
         const int64_t total_elems = ggml_nelements(dst);

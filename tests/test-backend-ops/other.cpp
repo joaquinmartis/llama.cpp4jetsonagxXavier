@@ -4656,6 +4656,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {4, 2, 1, 70000}, 4, 0, 1));
     // transposed b with ne[2] > 65535 (tiled launch limit in z)
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 8, 70000, 1}, 4, 0, 16));
+    // long transposed b: the kernel copies 8 rows at once, so cover row counts that are not a multiple of 8
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16}) {
+        for (int64_t n_rows : {1, 7, 8, 12, 60, 1028}) {
+            test_cases.emplace_back(new test_concat(type, {3, n_rows, 1, 1}, 512, 0, 16));
+            test_cases.emplace_back(new test_concat(type, {3, n_rows, 2, 3}, 126, 0, 16));
+        }
+    }
 
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_concat(type, {64, 4, 512, 1}, 512, 2, 0));
@@ -5017,6 +5024,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // NemoChonk Nano: the convolution input of a recurrent layer, 128 and 512 tokens
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 128, 0, 16));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 512, 0, 16));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
