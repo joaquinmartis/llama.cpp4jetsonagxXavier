@@ -4544,6 +4544,13 @@ llama_state_snapshot * llama_context::snapshot_find(uint64_t id) {
 uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags) {
     auto & snapshot = snapshots.at(i_buf);
     snapshot.id = 0;
+    for (auto & part : snapshot.parts) {
+        // the parts can be freed below
+        if (part.reading) {
+            ggml_backend_synchronize(part.backend);
+            part.reading = false;
+        }
+    }
 
     // LLAMA_STATE_SNAPSHOT_DISABLE=1: no buffers on the devices, the caller has to copy the state to host memory
     static const bool disable = [] {
@@ -4717,7 +4724,9 @@ bool llama_context::state_seq_snapshot_prefetch(uint64_t id, size_t max_size) {
         if (n > 0) {
             part.host.reserve(ggml_nbytes(part.all));
             part.host.resize(pos + n);
-            ggml_backend_tensor_get(part.all, part.host.data() + pos, pos, n);
+            // in order after the copy to part.all, nothing else writes there
+            ggml_backend_tensor_get_async(part.backend, part.all, part.host.data() + pos, pos, n);
+            part.reading = true;
         }
         done = done && part.host.size() == ggml_nbytes(part.all);
     }
@@ -4742,6 +4751,10 @@ size_t llama_context::state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, si
     state_seq_snapshot_prefetch(id, SIZE_MAX);
 
     for (auto & part : snapshot.parts) {
+        if (part.reading) {
+            ggml_backend_synchronize(part.backend);
+            part.reading = false;
+        }
         for (size_t i = 0; i < part.idx.size(); ++i) {
             const auto & cur = snapshot.entries[part.idx[i]];
             memcpy(dst + cur.data_offset, part.host.data() + ((char *) part.cpy[i]->data - (char *) part.all->data), cur.size);
@@ -5917,8 +5930,6 @@ bool llama_state_seq_snapshot_restore(llama_context * ctx, uint64_t id, llama_se
 }
 
 bool llama_state_seq_snapshot_prefetch(llama_context * ctx, uint64_t id, size_t max_size) {
-    ctx->synchronize();
-
     return ctx->state_seq_snapshot_prefetch(id, max_size);
 }
 

@@ -66,6 +66,7 @@ struct llama_state_snapshot {
         std::vector<ggml_tensor *> cpy;
         ggml_tensor *              all = nullptr; // bytes from the first to the last copy
         std::vector<uint8_t>       host;          // the first bytes of all, see state_seq_snapshot_prefetch()
+        bool                       reading = false; // the backend can still be writing to host
 
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf;

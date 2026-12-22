@@ -250,7 +250,8 @@ LLAMA_API uint64_t llama_state_seq_snapshot(struct llama_context * ctx, int i_bu
 LLAMA_API bool llama_state_seq_snapshot_restore(struct llama_context * ctx, uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags);
 
 // Read up to max_size more bytes of every buffer to host memory, so that llama_state_seq_snapshot_get_data() has less to wait for.
-// Returns true if there is nothing left to read.
+// The reads are queued: the ones queued right after a decode overlap with the devices that still work on it.
+// Returns true if there is nothing left to queue.
 LLAMA_API bool llama_state_seq_snapshot_prefetch(struct llama_context * ctx, uint64_t id, size_t max_size);
 
 // Same bytes as llama_state_seq_get_data_ext() at the time of the snapshot. Returns the size, or 0 if the snapshot was replaced.

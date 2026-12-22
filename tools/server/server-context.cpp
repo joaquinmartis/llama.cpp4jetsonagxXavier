@@ -5529,14 +5529,17 @@ private:
         // the prompt was not split: its state is still the current one, copy it now that the first token was sent
         if (slot.stats.n_gen == 1 && params_base.checkpoint_tail == 0) {
             create_prompt_end_checkpoint(slot, tok_idx);
-        } else if (params_base.checkpoint_tail == 0) {
-            prefetch_snapshot();
         }
 
         slot.print_timings_tg();
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        // the devices of the first layers and the network are idle while the last device computes the token
+        if (params_base.checkpoint_tail == 0 && n_batch_tokens <= (int32_t) slots.size()) {
+            prefetch_snapshot();
+        }
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
