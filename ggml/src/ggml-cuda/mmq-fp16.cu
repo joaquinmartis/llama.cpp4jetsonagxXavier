@@ -377,9 +377,17 @@ static constexpr int MMQ_FP16_Y_NTHREADS = 256;
 static constexpr int MMQ_FP16_Y_NVAL     = 16; // values per thread
 
 // Rows of src1 to FP16. A power of 2 brings the largest value of each row to [1, 2), so FP16 cannot overflow and the scaling is exact.
+// With has_act the activation is applied first, with the same operations as the kernels of SCALE + TANH + SCALE and RELU + SQR.
+static __device__ __forceinline__ float mmq_fp16_act(const float x, const ggml_cuda_mmq_fp16_act act) {
+    const float r = fmaxf(tanhf(act.scale * x) * act.softcap, 0.0f);
+    return r * r;
+}
+
+template <bool has_act>
 __launch_bounds__(MMQ_FP16_Y_NTHREADS)
 static __global__ void mmq_fp16_convert_y(
-        const char * __restrict__ src, half * __restrict__ dst, float * __restrict__ scale, const int ne0, const int ne1, const size_t nb1, const size_t nb2) {
+        const char * __restrict__ src, half * __restrict__ dst, float * __restrict__ scale, const int ne0, const int ne1, const size_t nb1, const size_t nb2,
+        const ggml_cuda_mmq_fp16_act act) {
     __shared__ float warp_max[MMQ_FP16_Y_NTHREADS/32];
 
     const int   row = blockIdx.y*ne1 + blockIdx.x;
@@ -391,6 +399,12 @@ static __global__ void mmq_fp16_convert_y(
     for (int i = 0; i < MMQ_FP16_Y_NVAL/4; ++i) {
         const int l = i*MMQ_FP16_Y_NTHREADS + threadIdx.x;
         v[i] = l < ne0/4 ? s[l] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (has_act) {
+            v[i].x = mmq_fp16_act(v[i].x, act);
+            v[i].y = mmq_fp16_act(v[i].y, act);
+            v[i].z = mmq_fp16_act(v[i].z, act);
+            v[i].w = mmq_fp16_act(v[i].w, act);
+        }
         m = fmaxf(m, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
     }
 #pragma unroll
@@ -585,7 +599,8 @@ bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor *
         ids->ne[1] > 32 && ids->ne[0]*ids->ne[1] > 2*src0->ne[2]; // MMVQ and MMQ are for few columns per expert
 }
 
-void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mmq_fp16_act * act) {
     cudaStream_t stream = ctx.stream();
 
     const int64_t n_experts   = src0->ne[2];
@@ -596,8 +611,10 @@ void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tenso
 
     ggml_cuda_pool_alloc<half>  y(ctx.pool(), nrows_y*src1->ne[0]);
     ggml_cuda_pool_alloc<float> y_scale(ctx.pool(), nrows_y);
-    mmq_fp16_convert_y<<<dim3(src1->ne[1], src1->ne[2], 1), MMQ_FP16_Y_NTHREADS, 0, stream>>>(
-        (const char *) src1->data, y.get(), y_scale.get(), src1->ne[0], src1->ne[1], src1->nb[1], src1->nb[2]);
+    const auto convert_y = act != nullptr ? mmq_fp16_convert_y<true> : mmq_fp16_convert_y<false>;
+    convert_y<<<dim3(src1->ne[1], src1->ne[2], 1), MMQ_FP16_Y_NTHREADS, 0, stream>>>(
+        (const char *) src1->data, y.get(), y_scale.get(), src1->ne[0], src1->ne[1], src1->nb[1], src1->nb[2],
+        act != nullptr ? *act : ggml_cuda_mmq_fp16_act{});
     CUDA_CHECK(cudaGetLastError());
 
     // one tile per expert, then the tiles for the kernels
@@ -636,8 +653,9 @@ bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor *
     return false;
 }
 
-void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
-    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mmq_fp16_act * act) {
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, act);
     GGML_ABORT("fatal error");
 }
 
