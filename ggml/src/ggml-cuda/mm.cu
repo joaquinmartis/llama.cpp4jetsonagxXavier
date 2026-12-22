@@ -89,6 +89,14 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
 static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
     switch (compute_type) {
         case GGML_TYPE_F16:
+            // GGML_CUDA_XAVIER_CUBLAS_F32=1: also on sm_72, without the conversion of the results after the GEMM. Below 0: all NVIDIA GPUs, for tests
+            // read for each operation, so that test programs can compare values
+            if (const char * env = getenv("GGML_CUDA_XAVIER_CUBLAS_F32")) {
+                const int v = atoi(env);
+                if (v != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && (v < 0 || (cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING))) {
+                    return GGML_TYPE_F32;
+                }
+            }
             return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc) ? GGML_TYPE_F32 : GGML_TYPE_F16;
         case GGML_TYPE_BF16:
             return type_dst == GGML_TYPE_BF16 || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_CDNA(cc) ?
@@ -508,6 +516,42 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+    // GGML_CUDA_VOLTA_F32_MMF=1: MMF, or MMVF for a few rows, instead of cuBLAS for F32 and BF16 weights on sm_72: it is slower, but
+    // without cuBLAS its memory and the time to load it are not needed. Below 0: on all NVIDIA GPUs, for tests
+    static const int volta_f32_mmf = getenv("GGML_CUDA_VOLTA_F32_MMF") != nullptr ? atoi(getenv("GGML_CUDA_VOLTA_F32_MMF")) : 0;
+    if (volta_f32_mmf != 0 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne02*ne03*ne12*ne13 == 1 &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && (volta_f32_mmf < 0 || (cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING))) {
+        const bool mmf = ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, /*src1_ncols =*/ 1, /*mul_mat_id =*/ false);
+        // these kernels take few columns: the groups of columns are channels that share src0
+        const int64_t group = mmf ? 16 : MMVF_MAX_BATCH_SIZE;
+        const auto run = [&](const int64_t col, const int64_t ncols, const int64_t nchannels) {
+            ggml_tensor y = *src1;
+            ggml_tensor d = *dst;
+            for (ggml_tensor * t : { &y, &d }) {
+                t->data  = (char *) t->data + col*t->nb[1];
+                t->ne[1] = ncols;
+                t->ne[2] = nchannels;
+                t->nb[2] = ncols*t->nb[1];
+                t->nb[3] = nchannels*t->nb[2];
+            }
+            if (mmf) {
+                ggml_cuda_mul_mat_f(ctx, src0, &y, nullptr, &d);
+            } else {
+                ggml_cuda_mul_mat_vec_f(ctx, src0, &y, nullptr, &d);
+            }
+        };
+        if (mmf || (ne01 <= 64 && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false))) {
+            const int64_t n = ne11/group;
+            if (n > 0) {
+                run(0, group, n);
+            }
+            if (ne11 % group > 0) {
+                run(group*n, ne11 % group, 1);
+            }
+            return false;
+        }
+    }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
@@ -516,6 +560,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (use_mmq_few) {
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
+    }
+    if (ggml_cuda_should_use_mmq_fp16_dense(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_fp16_dense(ctx, src0, src1, dst);
+        return false;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
