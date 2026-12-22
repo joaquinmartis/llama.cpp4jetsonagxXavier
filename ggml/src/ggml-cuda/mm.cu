@@ -7,6 +7,7 @@
 #include "fwht.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
+#include "mmq-fp16.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
@@ -684,6 +685,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
+        if (!scale_fold && ggml_cuda_should_use_mmq_fp16(src0, src1, ids, dst, cc)) {
+            ggml_cuda_mul_mat_id_fp16(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 

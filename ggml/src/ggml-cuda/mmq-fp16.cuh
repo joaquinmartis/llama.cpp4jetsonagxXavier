@@ -1,0 +1,9 @@
+#pragma once
+
+#include "common-context.cuh"
+
+// MUL_MAT_ID with MXFP4 weights for many tokens on sm_72 with FP16 tensor cores (WMMA m8n32k16, FP32 sums).
+// src1 is converted to FP16 and not to INT8, so the results differ from those of MMQ. Off by default, see GGML_CUDA_VOLTA_MMQ_FP16.
+bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
+
+void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
