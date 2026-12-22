@@ -312,14 +312,18 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
-// GGML_CUDA_CONCAT_TRANSPOSED: 0 = generic kernel (default), 1 = complete rows, 2 = tiles
-// only useful if the L2 cache or the TLB cannot hold a column of src1, f.ex. on Xavier: other GPUs can be slower
+// GGML_CUDA_CONCAT_TRANSPOSED: 0 = generic kernel, 1 = complete rows, 2 = tiles
+// default: 2 on Volta (5.2 -> 1.0 ms on Xavier for 512 x 16896), 0 on other GPUs, where it can be slower
 // returns false if it is off or the tensors do not have the layout that the kernel needs
 static bool concat_transposed_src1_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
-    static const int mode = []() {
+    static const int mode_env = []() {
         const char * env = getenv("GGML_CUDA_CONCAT_TRANSPOSED");
-        return env ? atoi(env) : 0;
+        return env ? atoi(env) : -1;
     }();
+
+    const int  cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool is_volta = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+    const int  mode     = mode_env >= 0 ? mode_env : (is_volta ? 2 : 0);
 
     // the short rows have the flat kernel, the uint4 reads need the alignment
     if ((mode != 1 && mode != 2) || dim != 0 || ggml_type_size(dst->type) != 4 || dst->nb[0] != 4 ||
