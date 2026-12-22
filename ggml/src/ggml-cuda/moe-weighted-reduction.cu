@@ -2,7 +2,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
 
-// T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
+// T: type of the experts and of dst (float or nv_bfloat16)
 template <typename T>
 static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
                                               const float * __restrict__ expert_scale,
@@ -16,16 +16,23 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
         return;
     }
 
-    const uint64_t first_row   = (uint64_t) token * n_expert_used;
-    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
+    // Whether this fusion applies depends on the memory layout, so the result must be the same as that of the MUL and ADD ops:
+    // round after every op like they do. __fmul_rn is never contracted into a fused multiply-add.
+    auto product = [&](const uint64_t row) {
+        T value = experts[row * n_embd + col];
+        if (expert_scale != nullptr) {
+            value = ggml_cuda_cast<T>(__fmul_rn(ggml_cuda_cast<float>(value), expert_scale[row]));
+        }
+        return ggml_cuda_cast<T>(__fmul_rn(ggml_cuda_cast<float>(value), weights[row]));
+    };
+
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
+    T              sum       = product(first_row);
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
+        sum = ggml_cuda_cast<T>(__fadd_rn(ggml_cuda_cast<float>(sum), ggml_cuda_cast<float>(product(first_row + expert))));
     }
-    dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
+    dst[token * n_embd + col] = sum;
 }
 
 template <typename T>
