@@ -176,6 +176,20 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// GGML_CUDA_MMQ_ID_WIDTHS: 1 = give each expert the tile width that holds its columns, 0 = one width for all experts (default: 1 on Volta).
+// A tile costs about 47 us for its weights and 1.1 us per column on Xavier (512 experts, 512 tokens, MXFP4), empty columns included.
+// With skewed experts a single width has both split experts, which load their weights again, and tiles with few columns.
+static bool ggml_cuda_mmq_use_id_widths(const ggml_type type, const int cc) {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_ID_WIDTHS");
+        return env != nullptr ? atoi(env) : -1;
+    }();
+    if (mode >= 0) {
+        return mode > 0;
+    }
+    return type == GGML_TYPE_MXFP4 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -284,6 +298,22 @@ void ggml_cuda_mul_mat_q(
         J_best = J_volta;
     }
 
+    ggml_cuda_mm_ids_widths widths;
+    if (ids && !fusion && J_volta == 0 && !use_native_fp4 && ne12*ids->ne[0] > 2*ne02 && ggml_cuda_mmq_use_id_widths(src0->type, cc)) {
+        for (const int J : { 8, 16, 32, 64 }) {
+            const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
+            if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                widths.add(J, ne02, ne12*ids->ne[0]);
+                nthreads_best = std::max(nthreads_best, config.nthreads);
+            }
+        }
+        if (widths.n > 1) {
+            J_best = std::max(J_best, widths.width[widths.n - 1]); // for the padding
+        } else {
+            widths.n = 0;
+        }
+    }
+
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
@@ -346,7 +376,8 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
 
-    const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
+    const int tile_width = widths.n > 0 ? ne_get_rows : J_best; // one tile per expert, split below
+    const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, tile_width);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
@@ -359,7 +390,7 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+            ne02, ne12, n_expert_used, ne11, tile_width, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -415,6 +446,23 @@ void ggml_cuda_mul_mat_q(
 
     if (J_volta > 0) {
         ggml_cuda_mul_mat_id_q_volta(args, stream);
+        return;
+    }
+    if (widths.n > 0) {
+        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_widths(ctx.pool(), widths.n_tiles());
+        ggml_cuda_pool_alloc<int32_t> counts(ctx.pool(), widths.n);
+        ggml_cuda_launch_mm_ids_split(tile_spec.get(), ntj, widths, tile_spec_widths.get(), counts.get(), stream);
+
+        for (int i = 0; i < widths.n; ++i) {
+            if (widths.size[i] == 0) {
+                continue;
+            }
+            mmq_args args_width  = args;
+            args_width.tile_spec = tile_spec_widths.get() + widths.offset[i];
+            args_width.ntj       = widths.size[i];
+            args_width.J_best    = widths.width[i];
+            ggml_cuda_mul_mat_q_switch_type(ctx, args_width, stream, prec_src1);
+        }
         return;
     }
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);

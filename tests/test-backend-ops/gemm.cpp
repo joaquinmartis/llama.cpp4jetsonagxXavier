@@ -1,6 +1,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <utility>
@@ -579,6 +580,51 @@ struct test_mul_mat_id : public test_case {
 
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, skip);
+    }
+};
+
+// MUL_MAT_ID with a skewed choice of the experts: the weight of the expert with rank r is r^(-skew/10), the ranks are shuffled
+struct test_mul_mat_id_skew : public test_mul_mat_id {
+    const int skew;
+
+    test_mul_mat_id_skew(ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k, int skew)
+        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k), skew(skew) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + "," + VAR_TO_STR(skew);
+    }
+
+    void init_ids(ggml_context * ctx) {
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::mt19937 rng(42);
+        std::vector<int32_t> rank(n_mats);
+        for (int i = 0; i < n_mats; i++) {
+            rank[i] = i;
+        }
+        std::shuffle(rank.begin(), rank.end(), rng);
+        std::uniform_real_distribution<double> dist(1e-9, 1.0);
+        std::vector<std::pair<double, int32_t>> keys(n_mats);
+        std::vector<int32_t> data(ids->ne[0]);
+        for (int64_t r = 0; r < ids->ne[1]; r++) {
+            // weighted sampling without replacement
+            for (int i = 0; i < n_mats; i++) {
+                keys[i] = { -std::log(dist(rng))*std::pow(rank[i] + 1.0, 0.1*skew), i };
+            }
+            std::sort(keys.begin(), keys.end());
+            for (int i = 0; i < n_mats; i++) {
+                data[i] = keys[i].second;
+            }
+            ggml_backend_tensor_set(ids, data.data(), r*ids->nb[1], n_mats*sizeof(int32_t));
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_ids(ctx);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        GGML_UNUSED(ctx); // keep the ids, all runs have the same tiles
     }
 };
 
@@ -1955,6 +2001,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8,  2,  false, 384, n, k, 512, true, true));
         }
         test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 256, n, 768));
+        for (int skew : {8, 20}) {
+            test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 10, true,  256, n, 768, skew));
+            test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 48, 10, false, 100, n, 768, skew));
+        }
         test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 256, n, 768, 0, false, true));
     }
     // nentries > 1024 with few-row MMQ: exercises the non-hash fallback quantizer
@@ -2043,6 +2093,11 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int n : {128, 256, 512}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, n,  768)); // up
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, n, 4096)); // down
+    }
+    // with real text some experts are used much more than others
+    for (int skew : {0, 8, 16}) {
+        test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, 512,  768, skew)); // up
+        test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, 512, 4096, skew)); // down
     }
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]

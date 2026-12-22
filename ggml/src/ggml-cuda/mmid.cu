@@ -387,3 +387,34 @@ void ggml_cuda_launch_mm_ids_helper(
             GGML_ABORT("fatal error");
     }
 }
+
+static __global__ void mm_ids_split(
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec_experts, const int n_tile_spec_experts,
+        const ggml_cuda_mm_ids_widths widths, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ counts) {
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < n_tile_spec_experts; i += gridDim.x*blockDim.x) {
+        const ggml_cuda_mm_id_tile_spec ts = tile_spec_experts[i];
+
+        for (int col = ts.col_low; col < ts.col_high;) {
+            int w = 0;
+            while (w < widths.n - 1 && widths.width[w] < ts.col_high - col) {
+                ++w;
+            }
+            const int col_high = min(col + widths.width[w], ts.col_high);
+            const int pos      = atomicAdd(&counts[w], 1);
+            tile_spec[widths.offset[w] + pos] = {ts.expert, col, col_high, /*padding =*/ 0};
+            col = col_high;
+        }
+    }
+}
+
+void ggml_cuda_launch_mm_ids_split(
+        const ggml_cuda_mm_id_tile_spec * tile_spec_experts, const int n_tile_spec_experts,
+        const ggml_cuda_mm_ids_widths & widths, ggml_cuda_mm_id_tile_spec * tile_spec, int32_t * counts, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemsetAsync(counts,    0, widths.n*sizeof(int32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(tile_spec, 0, widths.n_tiles()*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+
+    constexpr int nthreads = 64;
+    const dim3 block_nums(std::min((n_tile_spec_experts + nthreads - 1)/nthreads, 64), 1, 1);
+    const dim3 block_dims(nthreads, 1, 1);
+    mm_ids_split<<<block_nums, block_dims, 0, stream>>>(tile_spec_experts, n_tile_spec_experts, widths, tile_spec, counts);
+}
