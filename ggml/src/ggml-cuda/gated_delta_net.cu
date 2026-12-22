@@ -7,6 +7,7 @@
 #include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -72,6 +73,7 @@ gated_delta_net_cuda(const T *     q,
                                      float         scale,
                                      int64_t       state_slot_stride,
                                      int           K,
+                                     int           skip_zeros,
                                      const gdn_replay_args rep) {
     static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, S_v 128 without KDA");
     const uint32_t h_idx    = blockIdx.x;
@@ -84,6 +86,9 @@ gated_delta_net_cuda(const T *     q,
     constexpr int lanes_per_col = warp_size / cols_per_warp;
     constexpr int rows_per_lane = S_v / lanes_per_col;
     static_assert(S_v % lanes_per_col == 0, "S_v must be a multiple of lanes_per_col");
+
+    // the votes need full warps
+    constexpr bool can_skip = !KDA && !keep_rs_t && S_v >= ggml_cuda_get_physical_warp_size();
 
     const int lane        = threadIdx.x;
     const int col_in_warp = lane / lanes_per_col;              // column slot within the warp
@@ -111,6 +116,45 @@ gated_delta_net_cuda(const T *     q,
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * lanes_per_col + lane_in_col;
         s_shard[r]  = curr_state[i];
+    }
+
+    // a column without state and values stays zero. NemoChonk pads v from 64 to 128 to get a square state,
+    // this is half of its columns
+    if constexpr (can_skip && !replay) {
+        if (skip_zeros >= 1) {
+            bool nonzero = false;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                nonzero = nonzero || s_shard[r] != 0.0f;
+            }
+            nonzero = warp_reduce_any(nonzero);
+
+            // the lanes split the tokens, all of them check the columns of the warp
+            const T * v_col = v + sequence * sv3 + h_idx * sv1 + (blockIdx.z * blockDim.y + threadIdx.y) * cols_per_warp;
+            for (int t0 = 0; t0 < n_tokens && !nonzero; t0 += warp_size) {
+                const int t = t0 + lane;
+                if (t < n_tokens) {
+#pragma unroll
+                    for (int c = 0; c < cols_per_warp; c++) {
+                        nonzero = nonzero || ggml_cuda_cast<float>(v_col[t * sv2 + c]) != 0.0f;
+                    }
+                }
+                nonzero = warp_reduce_any(nonzero);
+            }
+
+            if (!nonzero) {
+                if (lane_in_col == 0) {
+                    for (int t = 0; t < n_tokens; t++) {
+                        attn_data[t * S_v * H + col] = 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    state[col * S_v + r * lanes_per_col + lane_in_col] = 0.0f;
+                }
+                return;
+            }
+        }
     }
 
     if constexpr (replay) {
@@ -239,6 +283,26 @@ gated_delta_net_cuda(const T *     q,
             // delta[col] = (v[col] - g * kv[col]) * beta
             float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
 
+            // the householder steps of NemoChonk only read the state on the last one, q is zero on the others
+            if (can_skip && skip_zeros >= 2) {
+                bool q_nonzero = false;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_nonzero = q_nonzero || q_reg[r] != 0.0f;
+                }
+                if (!warp_reduce_any(q_nonzero)) {
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+                    }
+                    if (lane_in_col == 0) {
+                        attn_data[col] = 0.0f;
+                    }
+                    attn_data += S_v * H;
+                    continue;
+                }
+            }
+
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
             float attn_partial = 0.0f;
@@ -343,6 +407,12 @@ static void launch_gated_delta_net(
     dim3      grid_dims(H, n_seqs, (S_v + cols_per_warp * num_warps - 1) / (cols_per_warp * num_warps));
     dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
 
+    // GGML_CUDA_GDN_SKIP_ZEROS: 0 = off, 1 = columns without state and values, 2 = and the output of steps with q = 0
+    static const int skip_zeros = [] {
+        const char * env = getenv("GGML_CUDA_GDN_SKIP_ZEROS");
+        return env ? atoi(env) : 2;
+    }();
+
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
@@ -353,7 +423,7 @@ static void launch_gated_delta_net(
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, skip_zeros, rep);
             return;
         }
     }
@@ -363,26 +433,26 @@ static void launch_gated_delta_net(
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, skip_zeros, rep);
             break;
         case 32:
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, skip_zeros, rep);
             break;
         case 64: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, skip_zeros, rep);
             break;
         }
         case 128: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, skip_zeros, rep);
             break;
         }
         default:

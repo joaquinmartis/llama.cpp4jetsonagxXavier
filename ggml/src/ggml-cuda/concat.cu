@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <cstdlib>
+#include <type_traits>
 
 // contiguous kernels
 template <typename T, int dim>
@@ -64,6 +65,53 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
             }
         }
     }
+}
+
+// dim 0 of contiguous 4-byte tensors with long rows: every block copies a part of one row, so there is no division per
+// element. wide: 4 elements per thread, the rows of all tensors must be aligned to 16 bytes
+template <bool wide>
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_cont_rows(const uint32_t * __restrict__ x, const uint32_t * __restrict__ y, uint32_t * __restrict__ dst,
+                     int64_t ne00, int64_t ne0, int64_t n_rows) {
+    using V = std::conditional_t<wide, uint4, uint32_t>;
+    constexpr int n = sizeof(V)/sizeof(uint32_t);
+
+    const int64_t i0 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * n;
+
+    ggml_cuda_pdl_sync();
+    if (i0 >= ne0) {
+        return;
+    }
+    for (int64_t row = blockIdx.y; row < n_rows; row += gridDim.y) {
+        const uint32_t * src = i0 < ne00 ? x + row * ne00 + i0 : y + row * (ne0 - ne00) + (i0 - ne00);
+        *(V *) (dst + row * ne0 + i0) = *(const V *) src;
+    }
+}
+
+// GGML_CUDA_CONCAT_ROWS: 0 = off, 1 = one element per thread, 2 = four (default)
+static bool concat_cont_rows_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cudaStream_t stream) {
+    static const int mode = []() {
+        const char * env = getenv("GGML_CUDA_CONCAT_ROWS");
+        return env ? atoi(env) : 2;
+    }();
+
+    if (mode < 1 || ggml_is_quantized(dst->type) || ggml_type_size(dst->type) != 4 || dst->ne[0] < 4*CUDA_CONCAT_BLOCK_SIZE ||
+            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    const bool wide = mode >= 2 && src0->ne[0] % 4 == 0 && src1->ne[0] % 4 == 0 &&
+        ((uintptr_t) src0->data | (uintptr_t) src1->data | (uintptr_t) dst->data) % sizeof(uint4) == 0;
+
+    const int64_t n_rows  = ggml_nrows(dst);
+    const int64_t n_block = CUDA_CONCAT_BLOCK_SIZE * (wide ? 4 : 1);
+    const dim3    grid((dst->ne[0] + n_block - 1) / n_block, std::min<int64_t>(n_rows, 65535));
+    const auto    kernel = wide ? concat_cont_rows<true> : concat_cont_rows<false>;
+
+    kernel<<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+        (const uint32_t *) src0->data, (const uint32_t *) src1->data, (uint32_t *) dst->data, src0->ne[0], dst->ne[0], n_rows);
+
+    return true;
 }
 
 template <typename T>
@@ -346,7 +394,9 @@ static bool concat_transposed_src1_cuda(const ggml_tensor * src0, const ggml_ten
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
-        concat_cont_cuda<T>(src0, src1, dst, dim, stream);
+        if (dim != 0 || !concat_cont_rows_cuda(src0, src1, dst, stream)) {
+            concat_cont_cuda<T>(src0, src1, dst, dim, stream);
+        }
     } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
         const size_t size0 = ggml_nbytes(src0);
         const size_t size1 = ggml_nbytes(src1);

@@ -4967,6 +4967,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
     }
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
+    for (int64_t Ts : {33, 64, 171, 512}) { // several blocks per sequence
+        test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
+        test_cases.emplace_back(new test_ssm_conv_state(256,  Ts, 3, false, false));
+    }
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
