@@ -1348,10 +1348,68 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// vec_dot_mxfp4_q8_1 with aligned loads of the weights. A block has 17 bytes, so its data has no alignment and
+// vec_dot_mxfp4_q8_1 needs 9 loads of one byte per thread. The result is the same bit for bit.
+// load == 1: 3 loads of 4 bytes and the exponent, load == 2: 2 loads of 16 bytes, which hold the whole block.
+template <int load>
+static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(VDR_MXFP4_Q8_1_MMVQ == 2, "bad vdr");
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+    const int         * q8  = (const int *) bq8_1->qs + iqs;
+
+    // every load has at least one byte of the block, so nothing is read outside of the allocation
+    uint32_t q[2];
+    uint32_t e;
+    if constexpr (load == 1) {
+        const uintptr_t  a  = (uintptr_t) bq4->qs + 4*iqs;
+        const uint32_t * a0 = (const uint32_t *) (a & ~(uintptr_t) 3);
+        const uint32_t * a2 = (const uint32_t *) ((a + 7) & ~(uintptr_t) 3); // a0 + 1 if a is aligned
+        const uint32_t   sh = 8*(a & 3);
+        const uint32_t   w1 = a0[1];
+        q[0] = __funnelshift_r(a0[0], w1,  sh);
+        q[1] = __funnelshift_r(w1,    *a2, sh);
+        e    = bq4->e;
+    } else {
+        const uintptr_t a  = (uintptr_t) bq4;
+        const uint4   * a0 = (const uint4 *) (a & ~(uintptr_t) 15);
+        const uint4     lo = a0[0];
+        const uint4     hi = a0[1];
+
+        const auto word = [&](const uint32_t i) { // word i of lo and hi, without an array in local memory
+            const uint32_t v0 = i & 1 ? lo.y : lo.x;
+            const uint32_t v1 = i & 1 ? lo.w : lo.z;
+            const uint32_t v2 = i & 1 ? hi.y : hi.x;
+            const uint32_t v3 = i & 1 ? hi.w : hi.z;
+            return i & 4 ? (i & 2 ? v3 : v2) : (i & 2 ? v1 : v0);
+        };
+        const uint32_t oe = a & 15;
+        const uint32_t oq = oe + 1 + 4*iqs; // at most 24, the last byte is at most 31
+        const uint32_t sh = 8*(oq & 3);
+        const uint32_t w1 = word(oq/4 + 1);
+        q[0] = __funnelshift_r(word(oq/4), w1, sh);
+        q[1] = __funnelshift_r(w1, word((oq + 7)/4), sh);
+        e    = (word(oe/4) >> (8*(oe & 3))) & 0xFF;
+    }
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        const int2 v = get_int_from_table_16(q[l], kvalues_mxfp4);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+
+    const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
 // Single token kernel for sm_70/sm_72. Each warp computes rows_per_warp rows alone, with the dot product of
 // mul_mat_vec_q: no shared memory, the q8_1 loads are shared by the rows, and short rows leave fewer threads idle.
 // The partial sums are added in the order of mul_mat_vec_q, so the result is the same bit for bit.
-template <ggml_type type, int rows_per_warp>
+// load: see vec_dot_mxfp4_q8_1_aligned, 0 = vec_dot of mul_mat_vec_q
+template <ggml_type type, int rows_per_warp, int load = 0>
 __launch_bounds__(4*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_q_volta(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const float * x_bias_ptr, float * dst_ptr,
@@ -1370,7 +1428,9 @@ static __global__ void mul_mat_vec_q_volta(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    static_assert(load == 0 || type == GGML_TYPE_MXFP4, "aligned loads are only for MXFP4");
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = load == 0 ? get_vec_dot_q_cuda(type) :
+        (load == 1 ? vec_dot_mxfp4_q8_1_aligned<1> : vec_dot_mxfp4_q8_1_aligned<2>);
 
     const int      lane = threadIdx.x;
     const uint32_t row0 = (blockIdx.x*blockDim.y + threadIdx.y) * rows_per_warp;
@@ -1484,6 +1544,20 @@ static int mmvq_volta_rows_per_warp(const ggml_type type) {
         default:
             return 0;
     }
+}
+
+// GGML_CUDA_VOLTA_MXFP4_LOAD: how mul_mat_vec_q_volta loads MXFP4 weights, 0 = bytes (default), 1 = 4 bytes, 2 = 16 bytes
+static int mmvq_volta_mxfp4_load() {
+    static const int load = [] {
+        const char * env = getenv("GGML_CUDA_VOLTA_MXFP4_LOAD");
+        const int value = env != nullptr ? atoi(env) : 0;
+        if (value < 0 || value > 2) {
+            GGML_LOG_WARN("%s: GGML_CUDA_VOLTA_MXFP4_LOAD must be 0, 1 or 2, using 0\n", __func__);
+            return 0;
+        }
+        return value;
+    }();
+    return load;
 }
 
 template <ggml_type type>
@@ -1617,6 +1691,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst, sample_ratio_fd,
                     (uint32_t) stride_sample_x, (uint32_t) stride_sample_y, (uint32_t) stride_sample_dst);
             };
+            if constexpr (type == GGML_TYPE_MXFP4) {
+                const int load = mmvq_volta_mxfp4_load();
+                if (load > 0) {
+                    switch (10*load + rows_per_warp) {
+                        case 11: launch(mul_mat_vec_q_volta<type, 1, 1>); break;
+                        case 12: launch(mul_mat_vec_q_volta<type, 2, 1>); break;
+                        case 14: launch(mul_mat_vec_q_volta<type, 4, 1>); break;
+                        case 21: launch(mul_mat_vec_q_volta<type, 1, 2>); break;
+                        case 22: launch(mul_mat_vec_q_volta<type, 2, 2>); break;
+                        case 24: launch(mul_mat_vec_q_volta<type, 4, 2>); break;
+                        default: GGML_ABORT("fatal error");
+                    }
+                    return;
+                }
+            }
             switch (rows_per_warp) {
                 case 1: launch(mul_mat_vec_q_volta<type, 1>); break;
                 case 2: launch(mul_mat_vec_q_volta<type, 2>); break;
