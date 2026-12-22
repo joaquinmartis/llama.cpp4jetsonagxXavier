@@ -209,14 +209,14 @@ static __global__ void mul_mat_id_mxfp4_volta(
 #endif // __CUDA_ARCH__ >= 720
 }
 
-// GGML_CUDA_VOLTA_MMQ_MXFP4: tile width 16 or 32, 0 disables the kernel
+// GGML_CUDA_VOLTA_MMQ_MXFP4: tile width 16 or 32, 0 disables the kernel (default: it is slower than mul_mat_q on Xavier)
 static int mmq_volta_env_J() {
     static const int J = [] {
         const char * env = getenv("GGML_CUDA_VOLTA_MMQ_MXFP4");
-        const int value = env != nullptr ? atoi(env) : 32;
+        const int value = env != nullptr ? atoi(env) : 0;
         if (value != 0 && value != 16 && value != 32) {
-            GGML_LOG_WARN("%s: GGML_CUDA_VOLTA_MMQ_MXFP4 must be 0, 16 or 32, using 32\n", __func__);
-            return 32;
+            GGML_LOG_WARN("%s: GGML_CUDA_VOLTA_MMQ_MXFP4 must be 0, 16 or 32, using 0\n", __func__);
+            return 0;
         }
         return value;
     }();
