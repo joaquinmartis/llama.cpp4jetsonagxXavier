@@ -947,8 +947,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
         ggml_cuda_moe_weighted_reduction_match & match) {
-    // the fused sum uses fused multiply-adds, so its result differs from the separate ops in the last bits.
-    // GGML_CUDA_MOE_REDUCTION=0 disables it, to compare graphs that do not fuse the same layers
+    // GGML_CUDA_MOE_REDUCTION=0 uses the separate ops, the result must be the same
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_MOE_REDUCTION");
         return env == nullptr || atoi(env) != 0;
