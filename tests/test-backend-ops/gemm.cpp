@@ -1921,6 +1921,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,  GGML_TYPE_F32, 6400, 10, false, 32, 16, 512, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,  GGML_TYPE_F32, 6400, 10, true,  32, 32, 512, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_F16, GGML_TYPE_F32, 6400, 10, false, 32, 32, 512, 0, false, true));
+    // MXFP4 experts with few, many and no columns, tiles of 128 rows (sm_72 has its own kernel for these)
+    for (int n : {9, 40, 300}) {
+        for (int64_t k : {256, 768, 2048}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 10, true,  256, n, k));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 10, false, 128, n, k, 0, true, true));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8,  2,  false, 384, n, k, 512, true, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 256, n, 768));
+        test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 256, n, 768, 0, false, true));
+    }
     // nentries > 1024 with few-row MMQ: exercises the non-hash fallback quantizer
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 128, false, 16, 9, 512, 0, false, true));
     // n_used == n_mats, so every expert can be skipped
@@ -1974,6 +1984,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // NemoChonk Nano experts at prompt processing, 512 with 10 used
+    for (int n : {128, 256, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, n,  768)); // up
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, n, 4096)); // down
+    }
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {

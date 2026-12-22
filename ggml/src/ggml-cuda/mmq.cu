@@ -3,6 +3,7 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmq-volta.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -277,6 +278,12 @@ void ggml_cuda_mul_mat_q(
     }
     GGML_ASSERT(J_best > 0);
 
+    // the weights and activations are the same for this kernel, only the tile width changes
+    const int J_volta = ids && !fusion ? ggml_cuda_mmq_volta_get_J(src0, dst, cc, smpbo) : 0;
+    if (J_volta > 0) {
+        J_best = J_volta;
+    }
+
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
@@ -406,6 +413,10 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
+    if (J_volta > 0) {
+        ggml_cuda_mul_mat_id_q_volta(args, stream);
+        return;
+    }
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
