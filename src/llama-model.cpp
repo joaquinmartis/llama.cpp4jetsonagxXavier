@@ -1988,6 +1988,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
+    // the MTP layers follow the last layer, so they always go to its device
+    // let another device hold them, without tensor overrides because these disable the pipeline parallelism
+    if (const char * env = getenv("LLAMA_MTP_DEVICE"); env && hparams.n_layer_nextn > 0) {
+        const int i_dev = atoi(env);
+        if (i_dev < 0 || i_dev >= (int) n_devices()) {
+            throw std::runtime_error(format("LLAMA_MTP_DEVICE: invalid device index %s, there are %d devices", env, (int) n_devices()));
+        }
+        auto * dev = devices.at(i_dev).dev;
+        for (int il = hparams.n_layer(); il < n_layer_all; ++il) {
+            if (pimpl->dev_layer[il].dev != cpu_dev) {
+                LLAMA_LOG_INFO("load_tensors: MTP layer %d assigned to device %s\n", il, ggml_backend_dev_name(dev));
+                pimpl->dev_layer[il] = { dev, &pimpl->gpu_buft_list.at(dev) };
+            }
+        }
+    }
+
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
