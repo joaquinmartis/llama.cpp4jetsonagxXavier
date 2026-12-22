@@ -23,6 +23,11 @@
 #include <mutex>
 #include <optional>
 
+// a send to a peer that closed the connection returns an error instead of ending the process
+#ifndef MSG_NOSIGNAL
+#  define MSG_NOSIGNAL 0
+#endif
+
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
 #  include <array>
@@ -817,7 +822,7 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     size_t bytes_sent = 0;
     while (bytes_sent < size) {
         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
-        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
+        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, MSG_NOSIGNAL);
         if (n < 0) {
             LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
                            bytes_sent, size_to_send);
@@ -847,7 +852,7 @@ bool socket_t::impl::send_parts(const rpc_send_part * parts, size_t n_parts) {
         struct msghdr msg = {};
         msg.msg_iov    = iov;
         msg.msg_iovlen = n_parts;
-        const ssize_t n = sendmsg(fd, &msg, 0);
+        const ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
         if (n < 0) {
             LOG_ERROR("sendmsg failed (size=%zu)\n", total);
             return false;
