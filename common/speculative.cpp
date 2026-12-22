@@ -2034,6 +2034,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_pos          pos;
         std::vector<float> h; // target h row of the previous position
     };
+    static constexpr size_t DEFER_MAX = 128;
     std::vector<deferred_token> deferred;
     bool defer        = false;
     bool verify_host  = false; // the verify rows of the last process() call are in verify_h
@@ -2226,10 +2227,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int32_t n_tokens = batch_in.size();
 
-        if (!deferred.empty() && !deferred_flush(batch_in.tokens[0].pos[0])) {
-            return false;
-        }
         verify_host = can_defer(batch_in);
+        if (!deferred.empty()) {
+            // without drafts for some time, the tokens are evaluated in groups instead of one by one
+            const llama_pos pos_beg = batch_in.tokens[0].pos[0];
+            deferred_trim(pos_beg);
+            const bool keep = verify_host && !deferred.empty() && deferred.back().pos == pos_beg - 1 &&
+                deferred.size() + n_tokens <= DEFER_MAX;
+            if (!keep && !deferred_flush(pos_beg)) {
+                return false;
+            }
+        }
         if (verify_host) {
             verify_h_rows[0] = n_tokens;
             verify_h[0].resize((size_t) n_tokens * n_embd);
