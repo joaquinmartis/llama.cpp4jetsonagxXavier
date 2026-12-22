@@ -12,6 +12,7 @@
 #  include <arpa/inet.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
+#  include <sys/uio.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <netdb.h>
@@ -209,6 +210,7 @@ struct socket_t::impl {
     impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
     ~impl();
     bool send_data(const void * data, size_t size);
+    bool send_parts(const rpc_send_part * parts, size_t n_parts);
     bool recv_data(void * data, size_t size);
     bool flush();
     void get_caps(uint8_t * local_caps);
@@ -826,6 +828,46 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     return true;
 }
 
+bool socket_t::impl::send_parts(const rpc_send_part * parts, size_t n_parts) {
+    size_t i    = 0;
+    size_t done = 0; // bytes of parts[i] already sent
+#ifndef _WIN32
+    static constexpr size_t MAX_PARTS = 4;
+    size_t total = 0;
+    for (size_t j = 0; j < n_parts; j++) {
+        total += parts[j].size;
+    }
+    if (!use_rdma && n_parts <= MAX_PARTS && total <= MAX_CHUNK_SIZE) {
+        // TCP_NODELAY is set, so each send() would leave in a packet of its own
+        struct iovec iov[MAX_PARTS];
+        for (size_t j = 0; j < n_parts; j++) {
+            iov[j].iov_base = const_cast<void *>(parts[j].data);
+            iov[j].iov_len  = parts[j].size;
+        }
+        struct msghdr msg = {};
+        msg.msg_iov    = iov;
+        msg.msg_iovlen = n_parts;
+        const ssize_t n = sendmsg(fd, &msg, 0);
+        if (n < 0) {
+            LOG_ERROR("sendmsg failed (size=%zu)\n", total);
+            return false;
+        }
+        done = (size_t) n;
+        while (i < n_parts && done >= parts[i].size) {
+            done -= parts[i].size;
+            i++;
+        }
+    }
+#endif
+    for (; i < n_parts; i++) {
+        if (parts[i].size > done && !send_data((const char *) parts[i].data + done, parts[i].size - done)) {
+            return false;
+        }
+        done = 0;
+    }
+    return true;
+}
+
 bool socket_t::impl::recv_data(void * data, size_t size) {
     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
 #ifdef GGML_RPC_RDMA_APPLE
@@ -961,6 +1003,10 @@ socket_t::~socket_t() = default;
 
 bool socket_t::send_data(const void * data, size_t size) {
     return pimpl->send_data(data, size);
+}
+
+bool socket_t::send_parts(const rpc_send_part * parts, size_t n_parts) {
+    return pimpl->send_parts(parts, n_parts);
 }
 
 bool socket_t::recv_data(void * data, size_t size) {

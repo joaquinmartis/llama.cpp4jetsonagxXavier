@@ -479,13 +479,8 @@ struct rpc_reader {
 };
 
 static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
-    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
-        return false;
-    }
-    if (!sock->send_data(msg, msg_size)) {
-        return false;
-    }
-    return sock->flush();
+    const rpc_send_part parts[] = { { &msg_size, sizeof(msg_size) }, { msg, msg_size } };
+    return sock->send_parts(parts, 2) && sock->flush();
 }
 
 static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
@@ -535,20 +530,14 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
 // No response
 static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
     uint8_t cmd_byte = cmd;
-    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
-        return false;
-    }
     const size_t request_size = input_size + payload_size;
-    if (!sock->send_data(&request_size, sizeof(request_size))) {
-        return false;
-    }
-    if (!sock->send_data(input, input_size)) {
-        return false;
-    }
-    if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
-        return false;
-    }
-    return sock->flush();
+    const rpc_send_part parts[] = {
+        { &cmd_byte,     sizeof(cmd_byte)     },
+        { &request_size, sizeof(request_size) },
+        { input,         input_size           },
+        { payload,       payload_size         },
+    };
+    return sock->send_parts(parts, 4) && sock->flush();
 }
 
 static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
