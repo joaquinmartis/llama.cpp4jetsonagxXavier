@@ -1022,6 +1022,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (launch_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(launch_event));
+    }
+    for (cudaStream_t launch_stream : launch_streams) {
+        if (launch_stream != nullptr) {
+            CUDA_CHECK(cudaStreamDestroy(launch_stream));
+        }
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -1042,6 +1050,27 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
 }
 
+// [TAG_CUDA_LAUNCH_QUEUES]
+void ggml_backend_cuda_context::launch_stream_set(cudaStream_t next) {
+    GGML_ASSERT(curr_stream_no == 0);
+
+    if (launch_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&launch_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(launch_event, stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(next, launch_event, 0));
+
+    // the pool of stream 0 stays valid: the streams run one after the other
+    streams[device][0] = next;
+
+    if (cublas_handles[device][0] != nullptr) {
+        CUBLAS_CHECK(cublasSetStream(cublas_handles[device][0], next));
+        if (cublas_workspaces[device][0] != nullptr) {
+            // cublasSetStream goes back to the default workspace
+            CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][0], cublas_workspaces[device][0], cublas_workspace_sizes[device]));
+        }
+    }
+}
 
 // cuda buffer
 
@@ -2657,6 +2686,17 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// [TAG_CUDA_LAUNCH_QUEUES] number of ops launched on a stream before moving to the next one, 0 uses a single stream
+// A launch queue holds ~1000 commands. When it is full, a launch blocks until the GPU makes room, and with it the thread
+// that feeds the other devices.
+static int ggml_cuda_launch_queue_ops() {
+    static const int n_ops = [] {
+        const char * env = getenv("GGML_CUDA_LAUNCH_QUEUE_OPS");
+        return env != nullptr ? std::max(0, atoi(env)) : 0;
+    }();
+    return n_ops;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -2762,6 +2802,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // [TAG_CUDA_LAUNCH_QUEUES]
+            const int          queue_ops    = use_cuda_graph || !stream_ctx.concurrent_events.empty() ? 0 : ggml_cuda_launch_queue_ops();
+            const cudaStream_t queue_stream = cuda_ctx->stream();
+            int                queue_n_ops  = 0;
+            int                queue_n_sets = 0;
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -2815,6 +2861,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                if (queue_ops > 0 && queue_n_ops++ >= queue_ops && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    cudaStream_t & next = cuda_ctx->launch_streams[queue_n_sets++ % cuda_ctx->n_launch_streams];
+                    if (next == nullptr) {
+                        CUDA_CHECK(cudaStreamCreateWithFlags(&next, cudaStreamNonBlocking));
+                    }
+                    cuda_ctx->launch_stream_set(next);
+                    queue_n_ops = 1;
+                }
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2861,6 +2916,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+
+            if (queue_n_sets > 0) {
+                // the code outside of this function only knows the main stream
+                cuda_ctx->launch_stream_set(queue_stream);
+                GGML_LOG_DEBUG("%s: %d nodes, %d launch queues\n", __func__, cgraph->n_nodes, queue_n_sets + 1);
+            }
         }
 
 #ifdef USE_CUDA_GRAPH

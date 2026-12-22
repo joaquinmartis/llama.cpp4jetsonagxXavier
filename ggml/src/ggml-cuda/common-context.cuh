@@ -194,6 +194,14 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // [TAG_CUDA_LAUNCH_QUEUES] extra streams that take the place of stream 0 in long graphs, one launch queue each
+    static constexpr int n_launch_streams = 4;
+    cudaStream_t launch_streams[n_launch_streams] = {};
+    cudaEvent_t  launch_event = nullptr;
+
+    // continue the work of stream 0 on another stream: next starts after everything queued so far
+    void launch_stream_set(cudaStream_t next);
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
