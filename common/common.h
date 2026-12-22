@@ -1407,6 +1407,12 @@ struct common_prompt_checkpoint {
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
 
+    // (optional) llama_state_seq_snapshot() that holds this state until data_tgt is filled in
+    uint64_t snapshot_id = 0;
+
+    // (optional) logits of the last token, the same prompt again can be sampled without evaluating a token
+    std::vector<float> logits;
+
     size_t size() const;
 
     bool empty() const;

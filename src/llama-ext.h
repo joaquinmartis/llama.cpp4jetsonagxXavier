@@ -233,3 +233,26 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// state snapshot
+//
+
+// Copy the state of a sequence to device buffers. A context has LLAMA_STATE_SNAPSHOT_N_BUF snapshots, a new one replaces the one in i_buf.
+// The buffers are allocated at the first use, each has the size of the state.
+// The copies are queued after the work of the last decode, one graph per backend, so this does not wait for the devices.
+// Returns the id of the snapshot, or 0 if it could not be made.
+#define LLAMA_STATE_SNAPSHOT_N_BUF 2
+
+LLAMA_API uint64_t llama_state_seq_snapshot(struct llama_context * ctx, int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags);
+
+// Returns false if the snapshot was replaced or does not fit. The state of the sequence is undefined in the last case.
+LLAMA_API bool llama_state_seq_snapshot_restore(struct llama_context * ctx, uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags);
+
+// Read up to max_size more bytes of every buffer to host memory, so that llama_state_seq_snapshot_get_data() has less to wait for.
+// Returns true if there is nothing left to read.
+LLAMA_API bool llama_state_seq_snapshot_prefetch(struct llama_context * ctx, uint64_t id, size_t max_size);
+
+// Same bytes as llama_state_seq_get_data_ext() at the time of the snapshot. Returns the size, or 0 if the snapshot was replaced.
+// If dst is nullptr, only returns the size.
+LLAMA_API size_t llama_state_seq_snapshot_get_data(struct llama_context * ctx, uint64_t id, uint8_t * dst, size_t size);
