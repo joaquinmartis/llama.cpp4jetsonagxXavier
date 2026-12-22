@@ -3068,7 +3068,7 @@ private:
         if (logits != nullptr) {
             cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
         }
-        if (i_buf >= 0 && ctx_dft == nullptr) {
+        if (i_buf >= 0 && can_snapshot()) {
             materialize_snapshot(i_buf);
             cur.snapshot_id = llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             if (cur.snapshot_id != 0) {
@@ -3089,6 +3089,15 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+    }
+
+    // the memory of a MTP context has no recurrent state, so its part of a checkpoint is small and always in host memory
+    bool can_snapshot() const {
+        if (ctx_dft == nullptr) {
+            return true;
+        }
+        const auto & types = params_base.speculative.types;
+        return std::all_of(types.begin(), types.end(), [](auto t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
     }
 
     // the state of the checkpoint is only on the devices
@@ -3126,7 +3135,7 @@ private:
 
     // allocate the snapshots at load time: during a prompt the allocation would wait for the devices
     void reserve_snapshots() {
-        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || ctx_dft != nullptr ||
+        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || !can_snapshot() ||
                 (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
             return;
         }
@@ -3213,7 +3222,7 @@ private:
         materialize_snapshots();
 
         // checkpoint at the end of the answer, it is used if the next message is edited later
-        if (ctx_dft != nullptr || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+        if (!can_snapshot() || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
             return;
         }
         for (auto & slot : slots) {
@@ -3261,9 +3270,9 @@ private:
         create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, snapshot_next_buf(), logits);
     }
 
-    // the draft model and the sampling on the device need the decode of the last token
+    // the sampling on the device and most drafts need the decode of the last token, for MTP its row is in the state of the checkpoint
     bool can_use_ckpt_logits(const server_slot & slot) const {
-        return params_base.checkpoint_tail == 0 && ctx_dft == nullptr && !spec && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+        return params_base.checkpoint_tail == 0 && (spec ? ctx_dft != nullptr && can_snapshot() : ctx_dft == nullptr) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
             !slot.task->params.sampling.backend_sampling && !slot.task->is_parent() && !slot.task->is_child() && slot.task->n_tokens_shared == 0 &&
             lora_all_alora(slot.lora) == false && !slot.need_embd();
     }
@@ -4915,6 +4924,10 @@ private:
                         slot.state = SLOT_STATE_GENERATING;
                         n_empty_consecutive = 0;
 
+                        if (slot.can_speculate()) {
+                            common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                        }
+
                         sample_next(slot, -1);
                         return;
                     }
@@ -5182,7 +5195,7 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     int i_buf = -1;
-                    if (do_checkpoint && checkpoint_tail == 0 && ctx_dft == nullptr) {
+                    if (do_checkpoint && checkpoint_tail == 0 && can_snapshot()) {
                         i_buf = snapshot_buf_mid(slot);
                         do_checkpoint = i_buf >= 0;
                     }
@@ -5544,7 +5557,7 @@ private:
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // the devices of the first layers and the network are idle while the last device computes the token
-        if (params_base.checkpoint_tail == 0 && n_batch_tokens <= (int32_t) slots.size()) {
+        if (params_base.checkpoint_tail == 0 && n_batch_tokens <= (int32_t) slots.size()*(1 + (spec ? common_speculative_n_max(spec.get()) : 0))) {
             prefetch_snapshot();
         }
 
