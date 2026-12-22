@@ -176,18 +176,15 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-// GGML_CUDA_MMQ_ID_WIDTHS: 1 = give each expert the tile width that holds its columns, 0 = one width for all experts (default: 1 on Volta).
+// GGML_CUDA_MMQ_ID_WIDTHS: 1 = give each expert the tile width that holds its columns, 0 = one width for all experts (default).
 // A tile costs about 47 us for its weights and 1.1 us per column on Xavier (512 experts, 512 tokens, MXFP4), empty columns included.
 // With skewed experts a single width has both split experts, which load their weights again, and tiles with few columns.
-static bool ggml_cuda_mmq_use_id_widths(const ggml_type type, const int cc) {
-    static const int mode = [] {
+static bool ggml_cuda_mmq_use_id_widths() {
+    static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_MMQ_ID_WIDTHS");
-        return env != nullptr ? atoi(env) : -1;
+        return env != nullptr && atoi(env) > 0;
     }();
-    if (mode >= 0) {
-        return mode > 0;
-    }
-    return type == GGML_TYPE_MXFP4 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+    return enabled;
 }
 
 void ggml_cuda_mul_mat_q(
@@ -299,7 +296,7 @@ void ggml_cuda_mul_mat_q(
     }
 
     ggml_cuda_mm_ids_widths widths;
-    if (ids && !fusion && J_volta == 0 && !use_native_fp4 && ne12*ids->ne[0] > 2*ne02 && ggml_cuda_mmq_use_id_widths(src0->type, cc)) {
+    if (ids && !fusion && J_volta == 0 && !use_native_fp4 && ne12*ids->ne[0] > 2*ne02 && ggml_cuda_mmq_use_id_widths()) {
         for (const int J : { 8, 16, 32, 64 }) {
             const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
             if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
