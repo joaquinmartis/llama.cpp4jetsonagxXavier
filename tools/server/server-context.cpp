@@ -1610,6 +1610,7 @@ private:
         slots.clear();
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        reserve_snapshots();
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -2994,9 +2995,9 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    // on_device: keep the state on the devices until materialize_snapshots(), otherwise it is copied to host memory now
+    // i_buf: keep the state in this snapshot on the devices until materialize_snapshots(), -1 to copy it to host memory now
     // logits: (optional) of the last token of the prompt
-    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const bool on_device = false, const float * logits = nullptr) {
+    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr) {
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
@@ -3061,8 +3062,7 @@ private:
         if (logits != nullptr) {
             cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
         }
-        if (on_device && ctx_dft == nullptr) {
-            const int i_buf = snapshot_next_buf();
+        if (i_buf >= 0 && ctx_dft == nullptr) {
             materialize_snapshot(i_buf);
             cur.snapshot_id = llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             if (cur.snapshot_id != 0) {
@@ -3115,6 +3115,45 @@ private:
         if (llama_state_seq_snapshot_prefetch(ctx_tgt, snapshot_owner[i_buf].lock()->snapshot_id, max_size)) {
             materialize_snapshot(i_buf);
         }
+    }
+
+    // allocate the snapshots at load time: during a prompt the allocation would wait for the devices
+    void reserve_snapshots() {
+        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || ctx_dft != nullptr ||
+                (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+            return;
+        }
+
+        // a state to get the sizes from
+        llama_token token = std::max(llama_vocab_bos(vocab), 0);
+        if (llama_decode(ctx_tgt, llama_batch_get_one(&token, 1)) == 0) {
+            for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+                llama_state_seq_snapshot(ctx_tgt, i, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+        }
+        llama_synchronize(ctx_tgt);
+        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        llama_perf_context_reset(ctx_tgt);
+    }
+
+    // buffers for a checkpoint inside of the prompt, -1 if there are none
+    // the copy of a snapshot to host memory waits for the devices, and they still work on the previous batches. So a prompt has at most one
+    // of these that was not copied: the next one replaces it. The other buffers are for the end of the prompt.
+    int snapshot_buf_mid(server_slot & slot) {
+        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            if (!snapshot_is_pending(i)) {
+                continue;
+            }
+            auto & checkpoints = slot.prompt.checkpoints;
+            const auto it = std::find(checkpoints.begin(), checkpoints.end(), snapshot_owner[i].lock());
+            if (it != checkpoints.end() && (*it)->id_task == slot.task->id) {
+                SLT_TRC(slot, "the checkpoint at n_tokens = %" PRId64 " is replaced by a newer one\n", (*it)->n_tokens);
+                checkpoints.erase(it);
+                return i;
+            }
+        }
+        const int i_buf = snapshot_next_buf();
+        return snapshot_is_pending(i_buf) ? -1 : i_buf;
     }
 
     // copies the snapshot of the devices to its checkpoint in host memory, if it still exists
@@ -3212,7 +3251,7 @@ private:
 
         const float * logits = can_use_ckpt_logits(slot) ? llama_get_logits_ith(ctx_tgt, tok_idx) : nullptr;
 
-        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, /* on_device = */ true, logits);
+        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, snapshot_next_buf(), logits);
     }
 
     // the draft model and the sampling on the device need the decode of the last token
@@ -5134,8 +5173,13 @@ private:
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
+                    int i_buf = -1;
+                    if (do_checkpoint && checkpoint_tail == 0 && ctx_dft == nullptr) {
+                        i_buf = snapshot_buf_mid(slot);
+                        do_checkpoint = i_buf >= 0;
+                    }
                     if (do_checkpoint) {
-                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, /* on_device = */ checkpoint_tail == 0);
+                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, i_buf);
                     }
                 }
 

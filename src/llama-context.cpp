@@ -4560,15 +4560,19 @@ uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama
         return 0;
     }
 
-    bool same = !snapshot.parts.empty() && entries.size() == snapshot.entries.size();
-    for (size_t i = 0; same && i < entries.size(); ++i) {
+    // the buffers fit if only the cells of the sequence changed: an allocation would wait for the devices
+    bool same_buf = !snapshot.parts.empty() && entries.size() == snapshot.entries.size();
+    bool same_src = true;
+    for (size_t i = 0; same_buf && i < entries.size(); ++i) {
         const auto & a = entries[i];
         const auto & b = snapshot.entries[i];
-        same = a.tensor == b.tensor && a.offset == b.offset && a.size == b.size;
+        same_buf = a.size == b.size && a.tensor->type == b.tensor->type &&
+            ggml_backend_buffer_get_type(a.tensor->buffer) == ggml_backend_buffer_get_type(b.tensor->buffer);
+        same_src = same_src && a.tensor == b.tensor && a.offset == b.offset;
     }
     snapshot.entries = std::move(entries);
 
-    if (!same) {
+    if (!same_buf) {
         // the sizes are always the same, unless the memory has a different number of cells for the sequence
         snapshot.parts.clear();
 
@@ -4627,6 +4631,12 @@ uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama
             part.gf_save = snapshot_build_graph(part.ctx_save, part, snapshot.entries, false);
 
             LLAMA_LOG_INFO("%s: '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(part.buft), ggml_backend_buffer_get_size(part.buf.get())/1024.0/1024.0);
+        }
+    }
+
+    if (same_buf && !same_src) {
+        for (auto & part : snapshot.parts) {
+            part.gf_save = snapshot_build_graph(part.ctx_save, part, snapshot.entries, false);
         }
     }
 
