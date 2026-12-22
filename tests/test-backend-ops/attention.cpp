@@ -2133,6 +2133,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
+    // Mistral 5 Nano with a growing context: attention, indexer, top-k and its mask, for a prompt ubatch and for 1 or 2 tokens
+    for (int64_t kv : {512, 1024, 2048, 2560, 4096, 8192, 16384, 32768}) {
+        for (int64_t nb : {512, 1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, kv, nb));
+            if (kv > 2048) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, nb, 1, 1, GGML_TYPE_F16));
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {kv, nb, 1, 1}, 2048));
+                test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, kv, 0, 0, 2048, 0, false, nb));
+            }
+        }
+    }
+
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));

@@ -187,7 +187,8 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
         case GGML_TYPE_F32:
             return ampere_mma_available(cc) || amd_mfma_available(cc);
         case GGML_TYPE_F16:
-            return volta_mma_available(cc) || turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
+            // not measured on Xavier, it keeps cuBLAS
+            return (volta_mma_available(cc) && cc != GGML_CUDA_CC_XAVIER) || turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
         case GGML_TYPE_BF16:
             return ampere_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
         default:

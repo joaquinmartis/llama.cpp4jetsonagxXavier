@@ -560,7 +560,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
-    if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
+    if (volta_mma_available(cc) || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
         int ncols2 = 1;
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
@@ -898,6 +898,15 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+// GGML_CUDA_XAVIER_FATTN_MMA=1: attention with tensor cores on Xavier, for more than 16 columns. 0 = default, the tile kernel
+static bool ggml_cuda_xavier_fattn_mma() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_XAVIER_FATTN_MMA");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -1013,7 +1022,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_TILE;
         }
         // without Q head grouping tensor cores are only faster for sufficiently large matrices
-        if (volta_mma_available(cc) || turing_mma_available(cc)) {
+        if ((volta_mma_available(cc) && cc != GGML_CUDA_CC_XAVIER) || turing_mma_available(cc)) {
             return Q->ne[1] >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
     }
@@ -1104,7 +1113,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
 
-    if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+    if (volta_mma_available(cc) && (cc != GGML_CUDA_CC_XAVIER || ggml_cuda_xavier_fattn_mma()) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel && Q->ne[1] * ncols2 <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
