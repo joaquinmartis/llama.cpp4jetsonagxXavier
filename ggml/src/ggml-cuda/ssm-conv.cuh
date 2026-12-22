@@ -21,4 +21,8 @@ struct ggml_cuda_ssm_conv_state {
     int64_t         n_dst;
 };
 
-void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
+// scratch: null, or where the kernel writes before the copy to silu_dst, for when silu_dst overlaps x
+void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst, float * scratch = nullptr);
+
+// GGML_CUDA_SSM_CONV_STATE_SPLIT: tokens per block for more than 32 tokens (default 32), 0 = keep the concat for them
+int ggml_cuda_ssm_conv_state_split();

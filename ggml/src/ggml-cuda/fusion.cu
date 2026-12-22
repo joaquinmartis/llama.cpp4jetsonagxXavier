@@ -1597,7 +1597,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         }
     }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && ggml_cuda_ssm_conv_state_split() == 0) || cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
@@ -1620,8 +1620,18 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     if (state->data != store->data || state->nb[1] != n_conv*sizeof(float) || state->nb[2] != store->nb[1]) {
         return 0;
     }
+    // without the alloc deps of graph_optimize (RPC) the result can take the place of x: the concat is not computed,
+    // so its memory is free for the result until x is no longer needed
+    const bool use_scratch = ggml_cuda_tensors_overlap(silu, x);
+    if (use_scratch) {
+        for (const ggml_tensor * src : { state, x, w, store, (const ggml_tensor *) silu }) {
+            if (ggml_cuda_tensors_overlap(cat, src)) {
+                return 0;
+            }
+        }
+    }
     for (const ggml_tensor * src : { state, x, w }) {
-        if (ggml_cuda_tensors_overlap(silu, src) || (src != state && ggml_cuda_tensors_overlap(store, src))) {
+        if ((src != x && ggml_cuda_tensors_overlap(silu, src)) || (src != state && ggml_cuda_tensors_overlap(store, src))) {
             return 0;
         }
     }
@@ -1640,7 +1650,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.store_ss = store->nb[1]/sizeof(float);
     args.n_dst    = n_conv;
 
-    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu, use_scratch ? (float *) cat->data : nullptr);
     return n - 1;
 }
 

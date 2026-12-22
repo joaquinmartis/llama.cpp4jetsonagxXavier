@@ -5024,9 +5024,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
-    // NemoChonk Nano: the convolution input of a recurrent layer, 128 and 512 tokens
-    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 128, 0, 16));
-    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 512, 0, 16));
+    // NemoChonk Nano, 512 tokens: q | k, then v
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, { 3072, 512, 1, 1}, 9216, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {12288, 512, 1, 1}, 4608, 0, 0));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
