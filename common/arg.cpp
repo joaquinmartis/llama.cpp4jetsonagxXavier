@@ -1714,6 +1714,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"-cpt", "--checkpoint-tail"}, "N",
+        string_format("number of prompt tokens evaluated after the last context checkpoint (default: %d)\n"
+            "0: save the checkpoint after the first generated token, without splitting the prompt. An identical prompt cannot use it\n"
+            "1 to 3: split only these tokens from the end of the prompt\n"
+            "4: also split at n_ubatch tokens before the end and at every user message", params.checkpoint_tail),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4) {
+                throw std::invalid_argument("checkpoint-tail must be between 0 and 4");
+            }
+            params.checkpoint_tail = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_TAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
