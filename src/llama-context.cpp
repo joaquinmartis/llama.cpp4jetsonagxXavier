@@ -4431,6 +4431,320 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
     }
 }
 
+//
+// state snapshot
+//
+
+class llama_io_write_snapshot : public llama_io_write_i {
+public:
+    llama_io_write_snapshot(std::vector<uint8_t> & data, std::vector<llama_state_snapshot::entry> & entries) : data(data), entries(entries) {}
+
+    void write(const void * src, size_t size) override {
+        check(size);
+        memcpy(data.data() + pos, src, size);
+        pos += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        check(size);
+        entries.push_back({tensor, offset, size, pos});
+        pos += size;
+    }
+
+    size_t n_bytes() override {
+        return pos;
+    }
+
+private:
+    void check(size_t size) const {
+        if (size > data.size() - pos) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+    }
+
+    std::vector<uint8_t> & data;
+    std::vector<llama_state_snapshot::entry> & entries;
+    size_t pos = 0;
+};
+
+class llama_io_read_snapshot : public llama_io_read_i {
+public:
+    llama_io_read_snapshot(const std::vector<uint8_t> & data) : data(data) {}
+
+    void read(void * dst, size_t size) override {
+        check(size);
+        memcpy(dst, data.data() + pos, size);
+        pos += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        check(size);
+        entries.push_back({tensor, offset, size, pos});
+        pos += size;
+    }
+
+    size_t n_bytes() override {
+        return pos;
+    }
+
+    std::vector<llama_state_snapshot::entry> entries;
+
+private:
+    void check(size_t size) const {
+        if (size > data.size() - pos) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+    }
+
+    const std::vector<uint8_t> & data;
+    size_t pos = 0;
+};
+
+// copies between the tensors of the memory and the snapshot
+static ggml_cgraph * snapshot_build_graph(
+        ggml_context_ptr & ctx, const llama_state_snapshot::part & part, const std::vector<llama_state_snapshot::entry> & entries, bool restore) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*part.idx.size()*ggml_tensor_overhead() + ggml_graph_overhead_custom(4*part.idx.size(), false),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ctx.reset(ggml_init(params));
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 4*part.idx.size(), false);
+
+    for (size_t i = 0; i < part.idx.size(); ++i) {
+        const auto  & cur = entries[part.idx[i]];
+        ggml_tensor * cpy = part.cpy[i];
+        ggml_tensor * org = ggml_view_1d(ctx.get(), cur.tensor, ggml_nelements(cpy), cur.offset);
+        ggml_backend_view_init(org);
+
+        ggml_tensor * node = restore ? ggml_cpy(ctx.get(), cpy, org) : ggml_cpy(ctx.get(), org, cpy);
+        ggml_backend_view_init(node);
+        ggml_build_forward_expand(gf, node);
+    }
+
+    return gf;
+}
+
+llama_state_snapshot * llama_context::snapshot_find(uint64_t id) {
+    for (auto & snapshot : snapshots) {
+        if (id != 0 && snapshot.id == id) {
+            return &snapshot;
+        }
+    }
+    return nullptr;
+}
+
+uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    auto & snapshot = snapshots.at(i_buf);
+    snapshot.id = 0;
+
+    // LLAMA_STATE_SNAPSHOT_DISABLE=1: no buffers on the devices, the caller has to copy the state to host memory
+    static const bool disable = [] {
+        const char * env = getenv("LLAMA_STATE_SNAPSHOT_DISABLE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (disable) {
+        return 0;
+    }
+
+    std::vector<llama_state_snapshot::entry> entries;
+    try {
+        snapshot.data.resize(state_seq_get_size(seq_id, flags));
+
+        llama_io_write_snapshot io(snapshot.data, entries);
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+        state_seq_write_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+
+    // the buffers fit if only the cells of the sequence changed: an allocation would wait for the devices
+    bool same_buf = !snapshot.parts.empty() && entries.size() == snapshot.entries.size();
+    bool same_src = true;
+    for (size_t i = 0; same_buf && i < entries.size(); ++i) {
+        const auto & a = entries[i];
+        const auto & b = snapshot.entries[i];
+        same_buf = a.size == b.size && a.tensor->type == b.tensor->type &&
+            ggml_backend_buffer_get_type(a.tensor->buffer) == ggml_backend_buffer_get_type(b.tensor->buffer);
+        same_src = same_src && a.tensor == b.tensor && a.offset == b.offset;
+    }
+    snapshot.entries = std::move(entries);
+
+    if (!same_buf) {
+        // the sizes are always the same, unless the memory has a different number of cells for the sequence
+        snapshot.parts.clear();
+
+        for (size_t i = 0; i < snapshot.entries.size(); ++i) {
+            const auto & cur  = snapshot.entries[i];
+            const auto   buft = ggml_backend_buffer_get_type(cur.tensor->buffer);
+
+            auto it = std::find_if(snapshot.parts.begin(), snapshot.parts.end(), [&](const auto & part) { return part.buft == buft; });
+            if (it == snapshot.parts.end()) {
+                snapshot.parts.emplace_back();
+                it = std::prev(snapshot.parts.end());
+                it->buft = buft;
+                for (auto * backend : backend_ptrs) {
+                    if (ggml_backend_get_device(backend) == ggml_backend_buft_get_device(buft) && ggml_backend_supports_buft(backend, buft)) {
+                        it->backend = backend;
+                        break;
+                    }
+                }
+                if (it->backend == nullptr) {
+                    snapshot.parts.clear();
+                    return 0;
+                }
+            }
+            it->idx.push_back(i);
+        }
+
+        for (auto & part : snapshot.parts) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ (part.idx.size() + 1)*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            part.ctx.reset(ggml_init(params));
+            for (const size_t i : part.idx) {
+                const auto & cur  = snapshot.entries[i];
+                const auto   type = cur.tensor->type;
+                GGML_ASSERT(cur.size % ggml_type_size(type) == 0);
+                part.cpy.push_back(ggml_new_tensor_1d(part.ctx.get(), type, cur.size/ggml_type_size(type)*ggml_blck_size(type)));
+            }
+            part.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(part.ctx.get(), part.buft));
+            if (!part.buf) {
+                LLAMA_LOG_WARN("%s: no memory for a snapshot in '%s'\n", __func__, ggml_backend_buft_name(part.buft));
+                snapshot.parts.clear();
+                return 0;
+            }
+
+            char * begin = (char *) part.cpy.front()->data;
+            char * end   = begin;
+            for (const auto * t : part.cpy) {
+                begin = std::min(begin, (char *) t->data);
+                end   = std::max(end,   (char *) t->data + ggml_nbytes(t));
+            }
+            part.all = ggml_new_tensor_1d(part.ctx.get(), GGML_TYPE_I8, end - begin);
+            ggml_backend_tensor_alloc(part.buf.get(), part.all, begin);
+
+            part.gf_save = snapshot_build_graph(part.ctx_save, part, snapshot.entries, false);
+
+            LLAMA_LOG_INFO("%s: '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(part.buft), ggml_backend_buffer_get_size(part.buf.get())/1024.0/1024.0);
+        }
+    }
+
+    if (same_buf && !same_src) {
+        for (auto & part : snapshot.parts) {
+            part.gf_save = snapshot_build_graph(part.ctx_save, part, snapshot.entries, false);
+        }
+    }
+
+    for (auto & part : snapshot.parts) {
+        part.host = {};
+        if (ggml_backend_graph_compute_async(part.backend, part.gf_save) != GGML_STATUS_SUCCESS) {
+            return 0;
+        }
+    }
+
+    snapshot.id = ++snapshot_id_last;
+    return snapshot.id;
+}
+
+bool llama_context::state_seq_snapshot_restore(uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const auto * ptr = snapshot_find(id);
+    if (ptr == nullptr) {
+        return false;
+    }
+    const auto & snapshot = *ptr;
+
+    llama_io_read_snapshot io(snapshot.data);
+    try {
+        uint32_t     magic;
+        llama_seq_id seq_id_read;
+        io.read(&magic, sizeof(magic));
+        io.read(&seq_id_read, sizeof(seq_id_read));
+        state_seq_read_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
+        return false;
+    }
+
+    // the same data in the same order as it was written, maybe to other cells
+    if (io.entries.size() != snapshot.entries.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < io.entries.size(); ++i) {
+        const auto & a = io.entries[i];
+        const auto & b = snapshot.entries[i];
+        if (a.data_offset != b.data_offset || a.size != b.size || a.tensor->type != b.tensor->type ||
+                ggml_backend_buffer_get_type(a.tensor->buffer) != ggml_backend_buffer_get_type(b.tensor->buffer)) {
+            return false;
+        }
+    }
+
+    for (auto & part : snapshot.parts) {
+        ggml_context_ptr ctx;
+        ggml_cgraph * gf = snapshot_build_graph(ctx, part, io.entries, true);
+        if (ggml_backend_graph_compute_async(part.backend, gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        // the graph is freed here
+        ggml_backend_synchronize(part.backend);
+    }
+
+    return true;
+}
+
+bool llama_context::state_seq_snapshot_prefetch(uint64_t id, size_t max_size) {
+    auto * snapshot = snapshot_find(id);
+    if (snapshot == nullptr) {
+        return true;
+    }
+
+    bool done = true;
+    for (auto & part : snapshot->parts) {
+        // one read per buffer, with RPC every read is a round trip
+        const size_t pos = part.host.size();
+        const size_t n   = std::min(max_size, ggml_nbytes(part.all) - pos);
+        if (n > 0) {
+            part.host.reserve(ggml_nbytes(part.all));
+            part.host.resize(pos + n);
+            ggml_backend_tensor_get(part.all, part.host.data() + pos, pos, n);
+        }
+        done = done && part.host.size() == ggml_nbytes(part.all);
+    }
+    return done;
+}
+
+size_t llama_context::state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, size_t size) {
+    auto * ptr = snapshot_find(id);
+    if (ptr == nullptr) {
+        return 0;
+    }
+    auto & snapshot = *ptr;
+    if (dst == nullptr) {
+        return snapshot.data.size();
+    }
+    if (size < snapshot.data.size()) {
+        return 0;
+    }
+
+    memcpy(dst, snapshot.data.data(), snapshot.data.size());
+
+    state_seq_snapshot_prefetch(id, SIZE_MAX);
+
+    for (auto & part : snapshot.parts) {
+        for (size_t i = 0; i < part.idx.size(); ++i) {
+            const auto & cur = snapshot.entries[part.idx[i]];
+            memcpy(dst + cur.data_offset, part.host.data() + ((char *) part.cpy[i]->data - (char *) part.all->data), cur.size);
+        }
+        part.host = {};
+    }
+
+    return snapshot.data.size();
+}
+
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     llama_file file(filepath, "rb");
 
@@ -5583,6 +5897,30 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+uint64_t llama_state_seq_snapshot(llama_context * ctx, int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    return ctx->state_seq_snapshot(i_buf, seq_id, flags);
+}
+
+bool llama_state_seq_snapshot_restore(llama_context * ctx, uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_snapshot_restore(id, seq_id, flags);
+}
+
+bool llama_state_seq_snapshot_prefetch(llama_context * ctx, uint64_t id, size_t max_size) {
+    ctx->synchronize();
+
+    return ctx->state_seq_snapshot_prefetch(id, max_size);
+}
+
+size_t llama_state_seq_snapshot_get_data(llama_context * ctx, uint64_t id, uint8_t * dst, size_t size) {
+    if (dst != nullptr) {
+        ctx->synchronize();
+    }
+
+    return ctx->state_seq_snapshot_get_data(id, dst, size);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

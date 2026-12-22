@@ -42,6 +42,40 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// one copy of the state of a sequence in device buffers, see llama_state_seq_snapshot()
+struct llama_state_snapshot {
+    uint64_t id = 0; // 0: empty
+
+    // the state as written by state_seq_get_data(), the tensor data is only filled in by state_seq_snapshot_get_data()
+    std::vector<uint8_t> data;
+
+    struct entry {
+        ggml_tensor * tensor;
+        size_t        offset;
+        size_t        size;
+        size_t        data_offset;
+    };
+    std::vector<entry> entries;
+
+    // the tensors of one buffer type
+    struct part {
+        ggml_backend_buffer_type_t buft    = nullptr;
+        ggml_backend_t             backend = nullptr;
+
+        std::vector<size_t>        idx; // entries
+        std::vector<ggml_tensor *> cpy;
+        ggml_tensor *              all = nullptr; // bytes from the first to the last copy
+        std::vector<uint8_t>       host;          // the first bytes of all, see state_seq_snapshot_prefetch()
+
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+
+        ggml_context_ptr ctx_save;
+        ggml_cgraph *    gf_save = nullptr;
+    };
+    std::vector<part> parts;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -183,6 +217,11 @@ struct llama_context {
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+
+    uint64_t state_seq_snapshot         (int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags);
+    bool     state_seq_snapshot_restore (uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags);
+    bool     state_seq_snapshot_prefetch(uint64_t id, size_t max_size);
+    size_t   state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, size_t size);
 
     bool state_load_file(
             const char * filepath,
@@ -543,6 +582,11 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    llama_state_snapshot * snapshot_find(uint64_t id);
+
+    std::array<llama_state_snapshot, LLAMA_STATE_SNAPSHOT_N_BUF> snapshots;
+    uint64_t             snapshot_id_last = 0;
 
     bool has_evaluated_once = false;
 

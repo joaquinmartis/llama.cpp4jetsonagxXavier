@@ -17,6 +17,9 @@ struct server_prompt_reuse {
     int32_t   n_past   = 0; // tokens to keep
     llama_pos pos_next = 0;
 
+    // the checkpoint is the whole prompt and has its logits, there is no token to evaluate
+    bool has_logits = false;
+
     // restore this checkpoint first, nullptr when the live state is used as it is
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
@@ -62,7 +65,7 @@ struct server_prompt {
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool use_logits = false) const;
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };

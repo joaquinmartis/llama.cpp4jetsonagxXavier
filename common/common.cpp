@@ -2902,7 +2902,7 @@ bool common_prompt_batch_decode(
 }
 
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    return data_tgt.size() + data_dft.size() + data_spec.size() + logits.size()*sizeof(float);
 }
 
 bool common_prompt_checkpoint::empty() const {
@@ -2918,6 +2918,9 @@ void common_prompt_checkpoint::clear() {
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+
+    snapshot_id = 0;
+    logits.clear();
 }
 
 void common_prompt_checkpoint::update_pos(
