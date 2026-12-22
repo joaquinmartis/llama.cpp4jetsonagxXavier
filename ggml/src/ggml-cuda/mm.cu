@@ -12,6 +12,9 @@
 #include "mm-small-k.cuh"
 
 #include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 static __global__ void k_compute_batched_ptrs(
@@ -563,6 +566,96 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     return true;
 }
 
+// Diagnostics only: GGML_CUDA_MOE_CAPTURE=<file> appends one text line for each MUL_MAT_ID with more than one token:
+//   name n_rows n_k n_experts n_used n_tokens xmax xrow : <columns of expert 0> <columns of expert 1> ...
+// GGML_CUDA_MOE_CAPTURE_X=1 also reads src1: xmax is its max. magnitude, xrow the smallest max. magnitude of a nonzero row
+// (both 0 without it, -1 if src1 has a value that is not finite).
+// It synchronizes the stream, so never set it while timing. Graphs that are recorded are skipped: set GGML_CUDA_DISABLE_GRAPHS=1.
+static void ggml_cuda_moe_capture(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    static const char * path = getenv("GGML_CUDA_MOE_CAPTURE");
+    if (path == nullptr || *path == '\0') {
+        return;
+    }
+    static FILE * file = [] {
+        FILE * f = fopen(path, "a");
+        if (f == nullptr) {
+            GGML_LOG_ERROR("ggml_cuda_moe_capture: cannot open %s\n", path);
+        }
+        return f;
+    }();
+    static const bool capture_x = getenv("GGML_CUDA_MOE_CAPTURE_X") != nullptr && atoi(getenv("GGML_CUDA_MOE_CAPTURE_X")) != 0;
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    if (file == nullptr || ids->ne[1] < 2) {
+        return;
+    }
+
+    cudaStream_t stream = ctx.stream();
+#ifdef USE_CUDA_GRAPH
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    if (status != cudaStreamCaptureStatusNone) {
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("%s: a CUDA graph is being recorded, set GGML_CUDA_DISABLE_GRAPHS=1 to capture all calls\n", __func__);
+            warned = true;
+        }
+        return;
+    }
+#endif // USE_CUDA_GRAPH
+
+    std::vector<char> ids_host(ggml_nbytes(ids));
+    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ids_host.size(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<int> count(src0->ne[2]);
+    for (int64_t it = 0; it < ids->ne[1]; ++it) {
+        for (int64_t iex = 0; iex < ids->ne[0]; ++iex) {
+            const int32_t id = *(const int32_t *) (ids_host.data() + it*ids->nb[1] + iex*ids->nb[0]);
+            if (id >= 0 && id < src0->ne[2]) {
+                ++count[id];
+            }
+        }
+    }
+
+    float xmax = 0.0f;
+    float xrow = 0.0f;
+    if (capture_x && src1->type == GGML_TYPE_F32) {
+        std::vector<float> row(src1->ne[0]*src1->ne[1]);
+        for (int64_t i2 = 0; i2 < src1->ne[2] && xmax >= 0.0f; ++i2) {
+            CUDA_CHECK(cudaMemcpy2D(row.data(), src1->ne[0]*sizeof(float), (const char *) src1->data + i2*src1->nb[2], src1->nb[1],
+                src1->ne[0]*sizeof(float), src1->ne[1], cudaMemcpyDeviceToHost));
+            for (int64_t i1 = 0; i1 < src1->ne[1]; ++i1) {
+                float m = 0.0f;
+                bool finite = true;
+                for (int64_t i0 = 0; i0 < src1->ne[0]; ++i0) {
+                    const float v = std::fabs(row[i1*src1->ne[0] + i0]);
+                    finite = finite && v <= 3.4e38f;
+                    m = std::max(m, v);
+                }
+                if (!finite) {
+                    xmax = -1.0f;
+                    break;
+                }
+                xmax = std::max(xmax, m);
+                if (m > 0.0f && (xrow == 0.0f || m < xrow)) {
+                    xrow = m;
+                }
+            }
+        }
+    }
+
+    fprintf(file, "%s %d %d %d %d %d %g %g :", dst->name[0] ? dst->name : "-", (int) src0->ne[1], (int) src0->ne[0], (int) src0->ne[2],
+        (int) ids->ne[0], (int) ids->ne[1], xmax, xrow);
+    for (const int c : count) {
+        fprintf(file, " %d", c);
+    }
+    fprintf(file, "\n");
+    fflush(file);
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -571,6 +664,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+
+    ggml_cuda_moe_capture(ctx, dst);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
