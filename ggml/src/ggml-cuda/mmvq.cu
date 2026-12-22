@@ -1448,6 +1448,10 @@ static int mmvq_volta_rows_per_warp(const ggml_type type) {
             static const int rows = read("GGML_CUDA_VOLTA_MMVQ_Q8_0");
             return rows;
         }
+        case GGML_TYPE_MXFP4: {
+            static const int rows = read("GGML_CUDA_VOLTA_MMVQ_MXFP4");
+            return rows;
+        }
         default:
             return 0;
     }
@@ -1553,7 +1557,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
-    if constexpr (type == GGML_TYPE_Q8_0) {
+    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4) {
         const bool volta         = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
         // the only fusion of this kernel is an F32 bias (MUL_MAT + ADD)
         const bool bias_only     = !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
