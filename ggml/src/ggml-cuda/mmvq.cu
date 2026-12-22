@@ -1350,6 +1350,7 @@ static void mul_mat_vec_q_moe_launch(
 
 // Single token kernel for sm_70/sm_72. Each warp computes rows_per_warp rows alone, with the dot product of
 // mul_mat_vec_q: no shared memory, the q8_1 loads are shared by the rows, and short rows leave fewer threads idle.
+// The partial sums are added in the order of mul_mat_vec_q, so the result is the same bit for bit.
 template <ggml_type type, int rows_per_warp>
 __launch_bounds__(4*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_q_volta(
@@ -1400,20 +1401,49 @@ static __global__ void mul_mat_vec_q_volta(
     const int blocks_per_row_x = ncols_x / qk;
     const int kqs              = vdr * (lane % (qi/vdr));
 
-    float sum[rows_per_warp] = {0.0f};
-    for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    // One partial sum for each warp that mul_mat_vec_q has: its warp w adds the iterations w, w + nparts, ...
+    // The parts rotate: the current one is always part[i][0]. This needs fewer registers than unrolling the loop by nparts,
+    // with more than 64 registers per thread fewer warps fit in an SM.
+    constexpr int nparts = calc_nwarps(type, 1, get_device_table_id());
+
+    float part[rows_per_warp][nparts] = {{0.0f}};
+    const auto rotate = [&](const int i, const float last) {
+#pragma unroll
+        for (int w = 0; w < nparts - 1; ++w) {
+            part[i][w] = part[i][w + 1];
+        }
+        part[i][nparts - 1] = last;
+    };
+
+    int iter = 0;
+    for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter, ++iter) {
         const int kby = kbx * (qk/QK8_1);
 #pragma unroll
         for (int i = 0; i < rows_per_warp; ++i) {
+            float acc = part[i][0];
             // the last warp can have fewer rows
             if (i == 0 || row0 + i < nrows_dst) {
-                sum[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                acc += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
             }
+            rotate(i, acc);
+        }
+    }
+    // complete the last turn, then part[i][w] is the sum of warp w
+    for (; iter % nparts != 0; ++iter) {
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; ++i) {
+            rotate(i, part[i][0]);
         }
     }
 
+    float sum[rows_per_warp];
 #pragma unroll
     for (int i = 0; i < rows_per_warp; ++i) {
+        sum[i] = part[i][0];
+#pragma unroll
+        for (int w = 1; w < nparts; ++w) {
+            sum[i] += part[i][w];
+        }
         sum[i] = warp_reduce_sum<WARP_SIZE>(sum[i]);
     }
 
@@ -1430,8 +1460,7 @@ static __global__ void mul_mat_vec_q_volta(
 // Rows per warp of mul_mat_vec_q_volta for a weight type, 0: use mul_mat_vec_q.
 // GGML_CUDA_VOLTA_MMVQ_<type> = 0, 1, 2 or 4, read once per process.
 static int mmvq_volta_rows_per_warp(const ggml_type type) {
-    const auto read = [](const char * name) {
-        constexpr int rows_default = 2;
+    const auto read = [](const char * name, const int rows_default) {
         const char * env = getenv(name);
         if (env == nullptr) {
             return rows_default;
@@ -1445,11 +1474,11 @@ static int mmvq_volta_rows_per_warp(const ggml_type type) {
     };
     switch (type) {
         case GGML_TYPE_Q8_0: {
-            static const int rows = read("GGML_CUDA_VOLTA_MMVQ_Q8_0");
+            static const int rows = read("GGML_CUDA_VOLTA_MMVQ_Q8_0", 1);
             return rows;
         }
         case GGML_TYPE_MXFP4: {
-            static const int rows = read("GGML_CUDA_VOLTA_MMVQ_MXFP4");
+            static const int rows = read("GGML_CUDA_VOLTA_MMVQ_MXFP4", 2);
             return rows;
         }
         default:
@@ -1569,7 +1598,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int64_t nrows    = (int64_t) nrows_dst*nchannels_dst*nsamples_dst;
         const int64_t min_rows = (int64_t) 4*nwarps*rows_per_warp*ggml_cuda_info().devices[device].nsm;
 
-        if (rows_per_warp > 0 && nrows >= min_rows) {
+        // Q8_0 on Xavier: mul_mat_vec_q is faster when its CUDA block reads the row in one pass or in a multiple of 4 passes
+        // (K = 768, 4096 and 12288, against 1536 and 3072). This is an observation, the cause is not known.
+        const int  blocks_per_pass = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;
+        const bool keep_default    = type == GGML_TYPE_Q8_0 &&
+            (blocks_per_row_x <= blocks_per_pass || blocks_per_row_x % (4*blocks_per_pass) == 0);
+
+        if (rows_per_warp > 0 && nrows >= min_rows && !keep_default) {
             const int  rows_per_block = nwarps*rows_per_warp;
             const dim3 block_nums((nrows_dst + rows_per_block - 1) / rows_per_block, nchannels_dst, nsamples_dst);
             const dim3 block_dims(warp_size, nwarps, 1);
