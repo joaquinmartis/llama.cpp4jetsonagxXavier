@@ -215,6 +215,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // see common_speculative_n_keep
+    virtual int32_t n_keep() const { return 0; }
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -2039,6 +2042,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool defer        = false;
     bool verify_host  = false; // the verify rows of the last process() call are in verify_h
 
+    // with one draft token the memory keeps id_last of draft(), that the target always takes, so an accepted draft leaves
+    // one token to evaluate. a rejected one leaves none: id_last is evaluated again to keep the graph of two tokens
+    deferred_token last = { LLAMA_TOKEN_NULL, -1, {} };
+
+    int32_t n_keep() const override {
+        return defer && n_max == 1 ? 1 : 0;
+    }
+
     // drop the tokens from pos_end on, and all of them if they do not continue the MTP memory
     void deferred_trim(llama_pos pos_end) {
         while (!deferred.empty() && deferred.back().pos >= pos_end) {
@@ -2197,6 +2208,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        last.id = LLAMA_TOKEN_NULL;
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2243,10 +2255,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h[0].resize((size_t) n_tokens * n_embd);
             llama_get_embeddings_nextn_rows(this->params.ctx_tgt, 0, n_tokens, verify_h[0].data());
 
+            const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(this->params.ctx_dft), 0);
             const float * h = pending_h[0].data();
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
-                deferred.push_back({ t.id, t.pos[0], std::vector<float>(h, h + n_embd) });
+                if (t.pos[0] > pos_max) {
+                    deferred.push_back({ t.id, t.pos[0], std::vector<float>(h, h + n_embd) });
+                }
                 h = verify_h[0].data() + (size_t) k * n_embd;
             }
             std::copy(h, h + n_embd, pending_h[0].begin());
@@ -2425,6 +2440,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!deferred.empty()) {
                 deferred_trim(dp.pos0);
                 deferred_add_to_batch();
+            }
+            if (n_keep() > 0) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                if (deferred.empty() && last.id != LLAMA_TOKEN_NULL && last.pos == dp.pos0 - 1 &&
+                        llama_memory_seq_pos_max(mem_dft, 0) == last.pos && llama_memory_seq_rm(mem_dft, 0, last.pos, -1)) {
+                    deferred.push_back(last);
+                    deferred_add_to_batch();
+                }
+                last = { dp.id_last, dp.pos0, pending_h[0] };
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
@@ -2612,6 +2636,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
         deferred.clear();
+        last.id = LLAMA_TOKEN_NULL;
     }
 };
 
@@ -3850,6 +3875,10 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 }
 
 // TODO: support the case of more than one speculative implementations having a state
+int32_t common_speculative_n_keep(const common_speculative * spec) {
+    return spec != nullptr && spec->impls.size() == 1 ? spec->impls[0]->n_keep() : 0;
+}
+
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
     if (spec == nullptr) {
         return false;
