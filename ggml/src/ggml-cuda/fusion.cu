@@ -7,8 +7,10 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "mmq-fp16.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -22,6 +24,7 @@
 #include "unary.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
@@ -2027,6 +2030,72 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// SCALE + TANH + SCALE + RELU + SQR + MUL_MAT_ID: the activation of MoE experts in the pass that converts src1 of the FP16 kernel.
+// The result is the same, bit by bit. GGML_CUDA_VOLTA_MMQ_FP16_ACT=1 enables it, only for operations that use GGML_CUDA_VOLTA_MMQ_FP16.
+// The variable is read for each operation, so that test-backend-ops can compare both.
+static int ggml_cuda_try_fuse_mmq_fp16_act(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const char * env = getenv("GGML_CUDA_VOLTA_MMQ_FP16_ACT");
+    if (env == nullptr || atoi(env) == 0) {
+        return 0;
+    }
+
+    const ggml_op ops[] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
+    int i_mm = i + 5;
+    while (i_mm < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[i_mm])) { // a view of the ids
+        ++i_mm;
+    }
+    if (i_mm >= cgraph->n_nodes) {
+        return 0;
+    }
+    const int nodes[] = { i, i + 1, i + 2, i + 3, i + 4, i_mm };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, nodes, 6, ops, &i_mm, 1)) {
+        return 0;
+    }
+    const char * capture = getenv("GGML_CUDA_MOE_CAPTURE"); // needs src1
+    if (capture != nullptr && *capture != '\0') {
+        return 0;
+    }
+
+    const ggml_tensor * scale   = cgraph->nodes[i];
+    const ggml_tensor * tanh    = cgraph->nodes[i + 1];
+    const ggml_tensor * softcap = cgraph->nodes[i + 2];
+    const ggml_tensor * relu    = cgraph->nodes[i + 3];
+    const ggml_tensor * sqr     = cgraph->nodes[i + 4];
+    ggml_tensor *       mm      = cgraph->nodes[i_mm];
+    const ggml_tensor * x       = scale->src[0];
+
+    if (tanh->src[0] != scale || softcap->src[0] != tanh || relu->src[0] != softcap || sqr->src[0] != relu ||
+        mm->src[1] != sqr || mm->src[0] == sqr || mm->src[2] == sqr) {
+        return 0;
+    }
+    if (ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU ||
+        ggml_get_op_params_f32(scale, 1) != 0.0f || ggml_get_op_params_f32(softcap, 1) != 0.0f) {
+        return 0;
+    }
+    if (x->type != GGML_TYPE_F32 || sqr->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, sqr) || !ggml_is_contiguous(x) || !ggml_is_contiguous(sqr)) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (ggml_get_src_scale(mm, 0) || !ggml_cuda_should_use_mmq_fp16(mm->src[0], x, mm->src[2], mm, cc)) {
+        return 0;
+    }
+    // only the first node of a fused group can wait for an async operation
+    if (ggml_cuda_internal_async_reads(*cuda_ctx, mm)) {
+        return 0;
+    }
+
+    // x may share its memory with the result: it is not used after the conversion, and the products are written after that
+    const ggml_cuda_mmq_fp16_act act = { ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(softcap, 0) };
+    ggml_cuda_mul_mat_id_fp16(*cuda_ctx, mm->src[0], x, mm->src[2], mm, &act);
+
+    static bool logged = false;
+    if (!logged) {
+        GGML_LOG_INFO("%s: using the fused activation for %s\n", __func__, mm->name);
+        logged = true;
+    }
+    return i_mm - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2034,6 +2103,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_mmq_fp16_act(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {

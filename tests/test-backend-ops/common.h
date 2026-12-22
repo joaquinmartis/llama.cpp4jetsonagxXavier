@@ -376,6 +376,9 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+
+    // perf repeats the last node of the graph, false to run the graph as it is
+    virtual bool perf_repeat_op() { return true; }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);

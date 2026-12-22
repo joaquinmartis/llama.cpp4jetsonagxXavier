@@ -534,6 +534,7 @@ struct test_mul_mat_id : public test_case {
 
         ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
         ggml_set_name(b, "b");
+        b = build_src1(ctx, b);
 
         ggml_tensor * s = nullptr;
         if (scale_gran == 3) {
@@ -562,6 +563,16 @@ struct test_mul_mat_id : public test_case {
         ggml_tensor * out = ggml_mul_mat_id_ext(ctx, as, b, ids, s, nullptr);
         ggml_set_name(out, "out");
 
+        return build_tail(ctx, out);
+    }
+
+    virtual ggml_tensor * build_src1(ggml_context * ctx, ggml_tensor * b) {
+        GGML_UNUSED(ctx);
+        return b;
+    }
+
+    virtual ggml_tensor * build_tail(ggml_context * ctx, ggml_tensor * out) {
+        GGML_UNUSED(ctx);
         return out;
     }
 
@@ -629,6 +640,44 @@ struct test_mul_mat_id_skew : public test_mul_mat_id {
 
     void reinit_perf_iter(ggml_context * ctx) override {
         GGML_UNUSED(ctx); // keep the ids, all runs have the same tiles
+    }
+};
+
+// SCALE + TANH + SCALE + RELU + SQR + MUL_MAT_ID (fused operation), the activation of the experts of Mistral 5 Nano
+struct test_mul_mat_id_act : public test_mul_mat_id_skew {
+    const bool reuse; // the activation has a second use, so it cannot be fused
+
+    ggml_tensor * act = nullptr;
+
+    test_mul_mat_id_act(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k, int skew, bool reuse = false)
+        : test_mul_mat_id_skew(type_a, GGML_TYPE_F32, n_mats, n_used, false, m, n, k, skew), reuse(reuse) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_ACT";
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool perf_repeat_op() override { return false; }
+
+    std::string vars() override {
+        return test_mul_mat_id_skew::vars() + "," + VAR_TO_STR(reuse);
+    }
+
+    ggml_tensor * build_src1(ggml_context * ctx, ggml_tensor * b) override {
+        const float limit = 16.0f;
+        act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, b, 1.0f/limit)), limit);
+        act = ggml_sqr(ctx, ggml_relu(ctx, act));
+        return act;
+    }
+
+    ggml_tensor * build_tail(ggml_context * ctx, ggml_tensor * out) override {
+        return reuse ? ggml_add(ctx, out, ggml_sum(ctx, act)) : out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id_skew::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "b"), -40.0f, 40.0f);
     }
 };
 
@@ -2104,6 +2153,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 10, true,  256, n, 768, skew));
             test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 48, 10, false, 100, n, 768, skew));
             test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 48, 10, false, 128, n, 4096, skew));
+            test_cases.emplace_back(new test_mul_mat_id_act(GGML_TYPE_MXFP4, 48, 10, 128, n, 4096, skew));
+            test_cases.emplace_back(new test_mul_mat_id_act(GGML_TYPE_MXFP4, 48, 10, 256, n,  768, skew, true));
         }
         test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 256, n, 768, 0, false, true));
     }
@@ -2199,6 +2250,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int skew : {0, 8, 16}) {
         test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, 512,  768, skew)); // up
         test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, 512, 4096, skew)); // down
+        test_cases.emplace_back(new test_mul_mat_id_act(GGML_TYPE_MXFP4, 512, 10, 768, 512, 4096, skew)); // down with the activation
     }
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
