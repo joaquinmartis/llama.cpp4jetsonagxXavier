@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <type_traits>
@@ -1558,6 +1559,318 @@ static __global__ void mul_mat_vec_q_volta(
     }
 }
 
+// The weights of one thread for two dot products of 4 values of a Q8_0 block, as loaded from the memory.
+template <int load>
+struct q8_0_raw {
+    uint32_t v[load == 0 ? 2 : load == 1 ? 4 : 3];
+    float    d;
+    uint32_t offset;
+};
+
+// A block has 34 bytes: the scale and 32 values, both only aligned to 2 bytes.
+// load == 0: 4 loads of 2 bytes, load == 1: 2 loads of 8 bytes, load == 2: 3 loads of 4 bytes, always with one more load for the scale.
+// Every load has at least one byte of the block, so nothing is read outside of the allocation.
+template <int load>
+static __device__ __forceinline__ q8_0_raw<load> q8_0_load(const block_q8_0 * b, const int iqs) {
+    q8_0_raw<load> r;
+    r.d      = b->d;
+    r.offset = 0;
+    if constexpr (load == 0) {
+        r.v[0] = get_int_b2(b->qs, iqs);
+        r.v[1] = get_int_b2(b->qs, iqs + 1);
+    } else {
+        const uintptr_t a = (uintptr_t) b->qs + 4*iqs;
+        if constexpr (load == 1) {
+            const uint2 lo = *(const uint2 *) ( a      & ~(uintptr_t) 7);
+            const uint2 hi = *(const uint2 *) ((a + 7) & ~(uintptr_t) 7);
+            r.v[0]   = lo.x;
+            r.v[1]   = lo.y;
+            r.v[2]   = hi.x;
+            r.v[3]   = hi.y;
+            r.offset = a & 7;
+        } else {
+            const uint32_t * p = (const uint32_t *) (a & ~(uintptr_t) 3);
+            r.v[0]   = p[0];
+            r.v[1]   = p[1];
+            r.v[2]   = *(const uint32_t *) ((a + 7) & ~(uintptr_t) 3);
+            r.offset = a & 3;
+        }
+    }
+    return r;
+}
+
+// the same operations as vec_dot_q8_0_q8_1, so the result is the same bit for bit
+template <int load>
+static __device__ __forceinline__ float q8_0_dot(const q8_0_raw<load> & r, const block_q8_1 * b, const int iqs) {
+    int v[2];
+    if constexpr (load == 0) {
+        v[0] = r.v[0];
+        v[1] = r.v[1];
+    } else {
+        uint32_t w0 = r.v[0];
+        uint32_t w1 = r.v[1];
+        uint32_t w2 = r.v[2];
+        if constexpr (load == 1) {
+            const bool odd = r.offset & 4;
+            w0 = odd ? r.v[1] : w0;
+            w1 = odd ? r.v[2] : w1;
+            w2 = odd ? r.v[3] : w2;
+        }
+        const uint32_t sh = 8*(r.offset & 3);
+        v[0] = __funnelshift_r(w0, w1, sh);
+        v[1] = __funnelshift_r(w1, w2, sh);
+    }
+    const int u[2] = { get_int_b4(b->qs, iqs), get_int_b4(b->qs, iqs + 1) };
+    return vec_dot_q8_0_q8_1_impl<float, 2>(v, u, r.d, __low2half(b->ds));
+}
+
+// Single token Q8_0 kernel for sm_70/sm_72, see mul_mat_vec_q_volta. A warp has rows_per_warp rows, or warps_per_row warps share one row.
+// The time of a row is mostly the latency of its loads. mul_mat_vec_q is fast if its loop has a multiple of 4 iterations (K = 4096, 12288):
+// the compiler unrolls the loop by 4, then the loads of 4 iterations overlap. Other rows (K = 3072) do not get that.
+// Here the weights of the next iterations are always loaded before the current one is used.
+// load: see q8_0_load, ahead: number of iterations that are loaded in advance
+// The terms are added in the order of mul_mat_vec_q, so the result is the same bit for bit.
+template <int rows_per_warp, int warps_per_row, int load, int ahead>
+__launch_bounds__(4*WARP_SIZE, rows_per_warp == 4 ? 6 : 8) // up to 80 or 64 registers
+static __global__ void mul_mat_vec_q8_0_volta(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const float * x_bias_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    const void    * GGML_CUDA_RESTRICT vx     = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy     = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids    = ids_ptr;
+    const float   *                    x_bias = x_bias_ptr; // can be dst
+    float         * GGML_CUDA_RESTRICT dst    = dst_ptr;
+
+    constexpr int nwarps          = 4;
+    constexpr int blocks_per_iter = VDR_Q8_0_Q8_1_MMVQ*WARP_SIZE/QI8_0; // per warp
+    constexpr int nparts          = calc_nwarps(GGML_TYPE_Q8_0, 1, get_device_table_id()); // see mul_mat_vec_q_volta
+    constexpr int nparts_warp     = nparts/warps_per_row;
+    constexpr int ngroups         = nwarps/warps_per_row;               // groups of warps that share rows
+    static_assert(QK8_0 == QK8_1 && nparts % warps_per_row == 0 && nwarps % warps_per_row == 0, "bad number of warps");
+
+    const int      lane = threadIdx.x;
+    const int      warp = threadIdx.y % warps_per_row; // in the group
+    const uint32_t row0 = (blockIdx.x*ngroups + threadIdx.y/warps_per_row)*rows_per_warp;
+    if (row0 >= nrows_dst) {
+        return;
+    }
+
+    const bool     write_row   = warp == 0 && lane < rows_per_warp && row0 + lane < nrows_dst;
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t sample_dst  = blockIdx.z;
+    const int64_t  offset_dst  = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+
+    if (ids && ids[channel_dst] < 0) {
+        // a negative id skips the expert, its rows of the result are zero
+        if (write_row) {
+            dst[offset_dst + lane] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t channel_x = ids ? (uint32_t) ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+    const uint32_t sample_x  = fastdiv(sample_dst, sample_ratio);
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_dst*stride_sample_y + channel_y*stride_channel_y;
+    const block_q8_0 * x = ((const block_q8_0 *) vx) + (int64_t) (sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x);
+
+    constexpr int threads_per_block = QI8_0/VDR_Q8_0_Q8_1_MMVQ;
+    const int     nblocks = ncols_x/QK8_0;
+    const int     iqs     = VDR_Q8_0_Q8_1_MMVQ*(lane % threads_per_block);
+
+    // the current sum of a row is always part[i][0], see mul_mat_vec_q_volta
+    float part[rows_per_warp][nparts_warp] = {{0.0f}};
+    const auto rotate = [&](const int i, const float last) {
+#pragma unroll
+        for (int w = 0; w < nparts_warp - 1; ++w) {
+            part[i][w] = part[i][w + 1];
+        }
+        part[i][nparts_warp - 1] = last;
+    };
+
+    const auto row_exists = [&](const int i) { return i == 0 || row0 + i < nrows_dst; };
+
+    constexpr int step = blocks_per_iter*warps_per_row;
+    q8_0_raw<load> next[rows_per_warp][ahead > 0 ? ahead : 1];
+    const auto fetch = [&](const int slot, const int kb) {
+        if (kb < nblocks) {
+#pragma unroll
+            for (int i = 0; i < rows_per_warp; ++i) {
+                if (row_exists(i)) {
+                    next[i][slot] = q8_0_load<load>(x + i*stride_row_x + kb, iqs);
+                }
+            }
+        }
+    };
+
+    int kb = warp*blocks_per_iter + lane/threads_per_block;
+#pragma unroll
+    for (int a = 0; a < ahead; ++a) {
+        fetch(a, kb + a*step);
+    }
+    int iter = 0;
+    for (; kb < nblocks; kb += step, ++iter) {
+        q8_0_raw<load> cur[rows_per_warp];
+        if constexpr (ahead == 0) {
+            fetch(0, kb);
+        }
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; ++i) {
+            cur[i] = next[i][0];
+#pragma unroll
+            for (int a = 0; a < ahead - 1; ++a) {
+                next[i][a] = next[i][a + 1];
+            }
+        }
+        if constexpr (ahead > 0) {
+            fetch(ahead - 1, kb + ahead*step);
+        }
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; ++i) {
+            float acc = part[i][0];
+            if (row_exists(i)) {
+                acc += q8_0_dot<load>(cur[i], &y[kb], iqs);
+            }
+            rotate(i, acc);
+        }
+    }
+    // complete the last turn, then part[i][w] is the sum of the iterations warp + warps_per_row*w, + nparts, ...
+    for (; iter % nparts_warp != 0; ++iter) {
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; ++i) {
+            rotate(i, part[i][0]);
+        }
+    }
+
+    float sum[rows_per_warp];
+    if constexpr (warps_per_row == 1) {
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; ++i) {
+            sum[i] = part[i][0];
+#pragma unroll
+            for (int w = 1; w < nparts; ++w) {
+                sum[i] += part[i][w];
+            }
+        }
+    } else {
+        static_assert(rows_per_warp == 1, "a shared row needs rows_per_warp == 1");
+        __shared__ float part_shared[ngroups][nparts][WARP_SIZE];
+        const int group = threadIdx.y/warps_per_row;
+        if (warp > 0) {
+#pragma unroll
+            for (int w = 0; w < nparts_warp; ++w) {
+                part_shared[group][warp + warps_per_row*w][lane] = part[0][w];
+            }
+        }
+        __syncthreads();
+        if (warp > 0) {
+            return;
+        }
+        sum[0] = part[0][0];
+#pragma unroll
+        for (int w = 1; w < nparts; ++w) {
+            sum[0] += w % warps_per_row == 0 ? part[0][w/warps_per_row] : part_shared[group][w][lane];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < rows_per_warp; ++i) {
+        sum[i] = warp_reduce_sum<WARP_SIZE>(sum[i]);
+    }
+
+    if (write_row) {
+        float result = sum[lane];
+        if (x_bias) {
+            const uint32_t channel_bias = ids ? channel_x : channel_dst;
+            result += x_bias[sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row0 + lane];
+        }
+        dst[offset_dst + lane] = result;
+    }
+}
+
+typedef void (*mul_mat_vec_q8_0_volta_t)(
+        const void *, const void *, const int32_t *, const float *, float *, uint32_t, uint32_t, uint3, uint32_t, uint3, uint32_t,
+        uint32_t, uint32_t, uint3, uint32_t, uint32_t, uint32_t);
+
+struct mmvq_q8_0_config {
+    int rows_per_warp = 0; // 0: not in the list
+    int warps_per_row = 0;
+    int load          = 0;
+    int ahead         = 0;
+
+    mul_mat_vec_q8_0_volta_t kernel() const {
+#define GGML_CUDA_Q8_0_KERNEL(R, W, L, A) \
+        if (rows_per_warp == R && warps_per_row == W && load == L && ahead == A) { return mul_mat_vec_q8_0_volta<R, W, L, A>; }
+#define GGML_CUDA_Q8_0_KERNELS(R, W, A) \
+        GGML_CUDA_Q8_0_KERNEL(R, W, 0, A) GGML_CUDA_Q8_0_KERNEL(R, W, 1, A) GGML_CUDA_Q8_0_KERNEL(R, W, 2, A)
+        GGML_CUDA_Q8_0_KERNELS(1, 1, 0) GGML_CUDA_Q8_0_KERNELS(1, 1, 1) GGML_CUDA_Q8_0_KERNELS(1, 1, 3)
+        GGML_CUDA_Q8_0_KERNELS(1, 4, 0) GGML_CUDA_Q8_0_KERNELS(1, 4, 1) GGML_CUDA_Q8_0_KERNELS(1, 4, 3)
+        GGML_CUDA_Q8_0_KERNELS(2, 1, 0) GGML_CUDA_Q8_0_KERNELS(2, 1, 1)
+        GGML_CUDA_Q8_0_KERNELS(4, 1, 0) GGML_CUDA_Q8_0_KERNELS(4, 1, 1)
+#undef GGML_CUDA_Q8_0_KERNELS
+#undef GGML_CUDA_Q8_0_KERNEL
+        return nullptr;
+    }
+};
+
+// GGML_CUDA_VOLTA_Q8_0_KERNEL: comma separated list of K[xM]:rows_per_warp:warps_per_row:load:ahead for mul_mat_vec_q8_0_volta.
+// The first entry with this K (0: any) and at most as many rows M is used. rows_per_warp = 0 is mul_mat_vec_q.
+// Without a match GGML_CUDA_VOLTA_MMVQ_Q8_0 decides. A '!' in front of the list uses it on all NVIDIA GPUs, for tests.
+// It is read for each operation, so that test-backend-ops can compare values without loading the weights again.
+// returns false if there is no match
+static bool mmvq_volta_q8_0_config(const int64_t ncols, const int64_t nrows, const bool volta, mmvq_q8_0_config & config) {
+    const char * s = getenv("GGML_CUDA_VOLTA_Q8_0_KERNEL");
+    if (s == nullptr || *s == '\0') {
+        return false;
+    }
+    if (*s == '!') {
+        ++s;
+    } else if (!volta) {
+        return false;
+    }
+    const char * list = s;
+    while (true) {
+        long k = 0, m = 0;
+        int  len = 0;
+        if (sscanf(s, "%ld%n", &k, &len) != 1) {
+            break;
+        }
+        s += len;
+        if (*s == 'x') {
+            if (sscanf(s, "x%ld%n", &m, &len) != 1) {
+                break;
+            }
+            s += len;
+        }
+        mmvq_q8_0_config c;
+        if (sscanf(s, ":%d:%d:%d:%d%n", &c.rows_per_warp, &c.warps_per_row, &c.load, &c.ahead, &len) != 4 ||
+                (c.rows_per_warp != 0 && c.kernel() == nullptr)) {
+            break;
+        }
+        s += len;
+        if (*s != '\0' && *s != ',') {
+            break;
+        }
+        if ((k == 0 || k == ncols) && nrows >= m) {
+            config = c;
+            return true;
+        }
+        if (*s == '\0') {
+            return false;
+        }
+        ++s;
+    }
+    static bool warned = false;
+    if (!warned) {
+        GGML_LOG_WARN("%s: bad GGML_CUDA_VOLTA_Q8_0_KERNEL '%s', it is ignored\n", __func__, list);
+        warned = true;
+    }
+    return false;
+}
+
 // Rows per warp of mul_mat_vec_q_volta for a weight type, 0: use mul_mat_vec_q.
 // GGML_CUDA_VOLTA_MMVQ_<type> = 0, 1, 2 or 4, read once per process.
 static int mmvq_volta_rows_per_warp(const ggml_type type) {
@@ -1715,7 +2028,27 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // the only fusion of this kernel is an F32 bias (MUL_MAT + ADD)
         const bool bias_only     = !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
             (!fusion.x_bias || fusion.x_bias_type == GGML_TYPE_F32);
-        const int  rows_per_warp = volta && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only ? mmvq_volta_rows_per_warp(type) : 0;
+        int        rows_per_warp = volta && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only ? mmvq_volta_rows_per_warp(type) : 0;
+
+        if constexpr (type == GGML_TYPE_Q8_0) {
+            mmvq_q8_0_config config;
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only &&
+                    mmvq_volta_q8_0_config(ncols_x, nrows_dst, volta, config)) {
+                if (config.rows_per_warp > 0) {
+                    const int  rows_per_block = 4/config.warps_per_row*config.rows_per_warp;
+                    const dim3 block_nums((nrows_dst + rows_per_block - 1) / rows_per_block, nchannels_dst, nsamples_dst);
+                    const dim3 block_dims(warp_size, 4, 1);
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+                    ggml_cuda_kernel_launch(config.kernel(), launch_params,
+                        vx, vy, ids, (const float *) fusion.x_bias, (float *) dst, (uint32_t) ncols_x, (uint32_t) nrows_dst, nchannels_y_fd,
+                        (uint32_t) stride_row_x, channel_ratio_fd, (uint32_t) stride_channel_x,
+                        (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst, sample_ratio_fd,
+                        (uint32_t) stride_sample_x, (uint32_t) stride_sample_y, (uint32_t) stride_sample_dst);
+                    return;
+                }
+                rows_per_warp = 0;
+            }
+        }
 
         // A warp walks the whole row alone: with few rows (e.g. 24 or 72) the GPU is not full and mul_mat_vec_q is faster.
         constexpr int nwarps   = 4;
@@ -1723,7 +2056,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int64_t min_rows = (int64_t) 4*nwarps*rows_per_warp*ggml_cuda_info().devices[device].nsm;
 
         // Q8_0 on Xavier: mul_mat_vec_q is faster when its CUDA block reads the row in one pass or in a multiple of 4 passes
-        // (K = 768, 4096 and 12288, against 1536 and 3072). This is an observation, the cause is not known.
+        // (K = 768, 4096 and 12288, against 1536 and 3072). The compiler unrolls its loop by 4, see mul_mat_vec_q8_0_volta.
         const int  blocks_per_pass = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;
         const bool keep_default    = type == GGML_TYPE_Q8_0 &&
             (blocks_per_row_x <= blocks_per_pass || blocks_per_row_x % (4*blocks_per_pass) == 0);
