@@ -1953,6 +1953,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
 
+    // single token MMVQ with few rows and with row counts that do not fill a CUDA block, also with batches
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
+        for (int64_t m : {1, 24, 72, 1001, 3075}) {
+            for (int64_t k : {32, 768, 1536}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 1, k, {3, 2}, {2, 2}));
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 10, k == 768, m, 1, k, 0, true, true));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 10, true,  4096, 1,  768));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 10, false,  768, 1, 4096));
+    }
+
     // multi-token (2 <= n <= 8) MoE MMVQ edge cases: strided experts (m_v > m), ids_offset, skip, and non-512-multiple k
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
         for (int n : {2, 4, 8}) {
@@ -2006,6 +2019,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 3, n, 3, {1, 1}, {1, 1})); // mix
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 3, n, 1, {1, 1}, {1, 1})); // write
     }
+
+    // NemoChonk Nano at decode: the dense projections {m, k} and the experts, 512 with 10 used
+    for (const std::array<int64_t, 2> & mk : std::vector<std::array<int64_t, 2>> {
+            {262144, 3072}, {12288, 3072}, {9216, 3072}, {4608, 3072}, {4096, 3072}, {3072, 3072}, {1536, 3072}, {768, 3072},
+            {72, 3072}, {24, 3072}, {3072, 12288}, {3072, 4096}, {3072, 1536}, {3072, 768} }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, 1,  768)); // up
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, 1, 4096)); // down
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {

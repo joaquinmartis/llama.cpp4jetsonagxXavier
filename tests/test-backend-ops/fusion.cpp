@@ -4578,6 +4578,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 4, 1, 1));
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 300, 1, 1));
 
+    // single token MMVQ with a bias: ssm_alpha and ffn_latent_up of NemoChonk, and a row count that does not fill a CUDA block
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
+        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+            test_cases.emplace_back(new test_mul_mat_add(type_a,   24, 1, 3072, mode));
+            test_cases.emplace_back(new test_mul_mat_add(type_a, 3072, 1,  768, mode));
+            test_cases.emplace_back(new test_mul_mat_add(type_a, 1001, 1, 1024, mode));
+        }
+        test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, 1, 2048, MUL_MAT_ADD_B_INPLACE));
+    }
+
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
         for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_F16}) {
