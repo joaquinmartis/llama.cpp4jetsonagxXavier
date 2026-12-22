@@ -217,7 +217,7 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
-static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
     if (ggml_cuda_unified_memory_enabled()) {
@@ -244,6 +244,51 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
     } else {
         err = cudaMalloc(ptr, size);
     }
+    return err;
+}
+
+// GGML_CUDA_RESERVE_MIB=N holds N MiB from before the weights are allocated until another allocation fails
+// on a Jetson the last allocations of a load can fail with free memory left, and then the pipeline parallelism is lost
+struct ggml_cuda_reserve {
+    std::mutex mutex;
+    void * ptr[GGML_CUDA_MAX_DEVICES] = {};
+};
+
+static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+    static const size_t reserve_size = []() -> size_t {
+        const char * env = getenv("GGML_CUDA_RESERVE_MIB");
+        return env ? (size_t) std::max(atoi(env), 0) << 20 : 0;
+    }();
+
+    if (reserve_size == 0) {
+        return ggml_cuda_device_malloc_impl(ptr, size, device);
+    }
+
+    static ggml_cuda_reserve reserve;
+    std::lock_guard<std::mutex> lock(reserve.mutex);
+
+    void *& held = reserve.ptr[device];
+
+    // only the weights are this large
+    if (held == nullptr && size >= (size_t) 1 << 30) {
+        if (ggml_cuda_device_malloc_impl(&held, reserve_size, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            held = nullptr;
+        }
+        GGML_LOG_INFO("%s: reserve of %zu MiB on device %d: %s\n", __func__, reserve_size >> 20, device, held ? "held" : "failed");
+    }
+
+    cudaError_t err = ggml_cuda_device_malloc_impl(ptr, size, device);
+    if (err == cudaErrorMemoryAllocation && held != nullptr) {
+        (void)cudaGetLastError();
+        CUDA_CHECK(cudaFree(held));
+        held = nullptr;
+
+        err = ggml_cuda_device_malloc_impl(ptr, size, device);
+        GGML_LOG_WARN("%s: allocation of %.2f MiB on device %d failed, retried with the reserve: %s\n",
+                __func__, size/1024.0/1024.0, device, err == cudaSuccess ? "ok" : "failed");
+    }
+
     return err;
 }
 
