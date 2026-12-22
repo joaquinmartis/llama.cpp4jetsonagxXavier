@@ -85,6 +85,7 @@ enum rpc_cmd {
     RPC_CMD_SUPPORTS_OP_BATCH,
     RPC_CMD_SUPPORTS_OP,
     RPC_CMD_GET_ALLOC_SIZE_BATCH,
+    RPC_CMD_PAD,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -119,6 +120,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
         case RPC_CMD_GET_ALLOC_SIZE_BATCH: return "GET_ALLOC_SIZE_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
+        case RPC_CMD_PAD:               return "PAD";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -546,10 +548,7 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // RPC response: | response_size (8 bytes) | response_data (response_size bytes) |
-static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
-    if (!send_rpc_cmd(sock, cmd, input, input_size)) {
-        return false;
-    }
+static bool recv_rpc_rsp(socket_ptr sock, void * output, size_t output_size) {
     uint64_t out_size;
     if (!sock->recv_data(&out_size, sizeof(out_size))) {
         return false;
@@ -561,6 +560,10 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
         return false;
     }
     return true;
+}
+
+static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
+    return send_rpc_cmd(sock, cmd, input, input_size) && recv_rpc_rsp(sock, output, output_size);
 }
 
 // RPC client-side implementation
@@ -640,6 +643,11 @@ public:
         return true;
     }
 
+    bool empty() {
+        std::unique_lock<std::mutex> lock(mutex);
+        return queue.empty();
+    }
+
     void interrupt() {
         std::unique_lock<std::mutex> lock(mutex);
         interrupted = true;
@@ -653,6 +661,30 @@ private:
     std::mutex mutex;
     std::condition_variable cvar;
 };
+
+// some network drivers, e.g. USB NCM, hold small packets for more than 1 ms to join them with later ones, and send at once
+// when a block fills. RPC_CMD_PAD follows a message with enough bytes to fill the block that holds the end of the message.
+// the other side reads the message as soon as it arrives, and discards the pad later.
+// request: | response_size (8 bytes) | pad |, response: response_size bytes, without a header
+static size_t rpc_pad_size() {
+    static const size_t size = [] {
+        const char * env = getenv("GGML_RPC_PAD_KIB");
+        return env ? (size_t) std::min(std::max(atoi(env), 0), 1024)*1024 : 0;
+    }();
+    return size;
+}
+
+static bool discard_data(const socket_ptr & sock, size_t size) {
+    uint8_t buf[4096];
+    while (size > 0) {
+        const size_t n = std::min(size, sizeof(buf));
+        if (!sock->recv_data(buf, n)) {
+            return false;
+        }
+        size -= n;
+    }
+    return true;
+}
 
 class rpc_dispatcher {
 public:
@@ -733,6 +765,11 @@ private:
 
     rpc_msg_queue queue;
     socket_ptr    sock;
+
+    // only used by the thread of the dispatcher
+    bool send_pad(bool response);
+    std::vector<uint8_t> pad;
+    size_t               pad_unread = 0; // bytes of the last pad of the server that were not read yet
 
     rpc_dispatcher_flags flags = {};
 
@@ -844,7 +881,14 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
     return true;
 }
 
+bool rpc_dispatcher::send_pad(bool response) {
+    const uint64_t response_size = response ? pad.size() : 0;
+    pad_unread += response_size;
+    return send_rpc_cmd_payload(sock, RPC_CMD_PAD, &response_size, sizeof(response_size), pad.data(), pad.size());
+}
+
 void rpc_dispatcher::work() {
+    pad.resize(rpc_pad_size());
     auto last_cmd = std::chrono::steady_clock::now();
     while (running) {
         rpc_msg_ptr msg_ptr;
@@ -865,10 +909,19 @@ void rpc_dispatcher::work() {
             const bool trace = rpc_log_debug_level() >= 3;
             const auto t0 = std::chrono::steady_clock::now();
             if (msg_ptr->output) {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
+                // the pad of the previous response comes before this response
+                const size_t unread = pad_unread;
+                pad_unread = 0;
+                status = status && (pad.empty() || send_pad(true));
+                status = status && discard_data(sock, unread) && recv_rpc_rsp(sock, msg_ptr->output, msg_ptr->output_size);
                 RPC_STATUS_ASSERT(status);
             } else {
                 bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                const bool graph = msg_ptr->cmd == RPC_CMD_GRAPH_COMPUTE || msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE;
+                if (status && graph && !pad.empty() && queue.empty()) {
+                    status = send_pad(false);
+                }
                 RPC_STATUS_ASSERT(status);
             }
             if (trace) {
@@ -2932,6 +2985,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
     sock->update_caps(req.conn_caps);
     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
     std::vector<uint8_t> input;
+    std::vector<uint8_t> pad;
     while (true) {
         if (!sock->recv_data(&cmd, 1)) {
             break;
@@ -2962,6 +3016,19 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_GET_ALLOC_SIZE_BATCH: {
                     std::vector<uint64_t> response;
                     ok = recv_msg(sock, input) && server.ops_batch((rpc_cmd) cmd, input, response) && send_msg(sock, response.data(), response.size()*sizeof(uint64_t));
+                    break;
+                }
+                case RPC_CMD_PAD: {
+                    // the response goes first, right after the response of the previous command
+                    uint64_t input_size;
+                    uint64_t response_size;
+                    ok = sock->recv_data(&input_size, sizeof(input_size)) && input_size >= sizeof(response_size) &&
+                         sock->recv_data(&response_size, sizeof(response_size)) && response_size <= 1024*1024;
+                    if (ok && response_size > 0) {
+                        pad.resize(response_size);
+                        ok = sock->send_data(pad.data(), pad.size()) && sock->flush();
+                    }
+                    ok = ok && discard_data(sock, input_size - sizeof(response_size));
                     break;
                 }
                 case RPC_CMD_ALLOC_BUFFER:      ok = rpc_serve<RPC_CMD_ALLOC_BUFFER>     (sock, server, &rpc_server::alloc_buffer);      break;
