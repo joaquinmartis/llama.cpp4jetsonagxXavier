@@ -12,6 +12,8 @@
 #include "sampling.h"
 
 #include <algorithm>
+#include <limits>
+#include <cstdlib>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -2024,6 +2026,62 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // a round evaluates the MTP layer twice: process() for the verified tokens, then draft() for the sampled one
+    // with one sequence keep the few verified tokens here and evaluate them in the batch of draft(): one graph less per
+    // round, and the rejected tokens are not evaluated at all. LLAMA_MTP_DEFER=0 disables it
+    struct deferred_token {
+        llama_token        id;
+        llama_pos          pos;
+        std::vector<float> h; // target h row of the previous position
+    };
+    std::vector<deferred_token> deferred;
+    bool defer        = false;
+    bool verify_host  = false; // the verify rows of the last process() call are in verify_h
+
+    // drop the tokens from pos_end on, and all of them if they do not continue the MTP memory
+    void deferred_trim(llama_pos pos_end) {
+        while (!deferred.empty() && deferred.back().pos >= pos_end) {
+            deferred.pop_back();
+        }
+        if (!deferred.empty() &&
+                deferred.front().pos != llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0) + 1) {
+            deferred.clear();
+        }
+    }
+
+    void deferred_add_to_batch() {
+        for (const auto & t : deferred) {
+            const int32_t idx = batch.add(t.id, t.pos, 0, false);
+            batch.set_embd_state(idx, { t.h.data(), 1, (size_t) n_embd });
+        }
+    }
+
+    // evaluate the tokens that no draft() call took
+    bool deferred_flush(llama_pos pos_end) {
+        deferred_trim(pos_end);
+        if (deferred.empty()) {
+            return true;
+        }
+        batch.clear();
+        deferred_add_to_batch();
+        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        deferred.clear();
+        batch.clear();
+        if (rc != 0) {
+            SPC_ERR("llama_process(ctx_dft) of the deferred tokens failed rc=%d\n", (int) rc);
+        }
+        return rc == 0;
+    }
+
+    bool can_defer(const common_batch & batch_in) const {
+        if (!defer || batch_in.size() > n_max + 1) {
+            return false;
+        }
+        return std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(), [](const common_batch::token & t) {
+            return t.id != LLAMA_TOKEN_NULL && t.seq_id == 0 && t.output;
+        });
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2111,6 +2169,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        const char * env_defer = getenv("LLAMA_MTP_DEFER");
+        defer = dev_rows && n_seq == 1 && (env_defer == nullptr || atoi(env_defer) != 0);
+        SPC_TRC("- verified tokens evaluated with the next draft: %s\n", defer ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2141,7 +2203,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         auto * ctx_dft = this->params.ctx_dft;
-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const llama_pos pos_max = deferred.empty() ?
+            llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) : deferred.back().pos;
 
         if (pos_max < N - 1 && !is_mem_shared) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
@@ -2162,6 +2225,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
+
+        if (!deferred.empty() && !deferred_flush(batch_in.tokens[0].pos[0])) {
+            return false;
+        }
+        verify_host = can_defer(batch_in);
+        if (verify_host) {
+            verify_h_rows[0] = n_tokens;
+            verify_h[0].resize((size_t) n_tokens * n_embd);
+            llama_get_embeddings_nextn_rows(this->params.ctx_tgt, 0, n_tokens, verify_h[0].data());
+
+            const float * h = pending_h[0].data();
+            for (int k = 0; k < n_tokens; ++k) {
+                const auto & t = batch_in.tokens[k];
+                deferred.push_back({ t.id, t.pos[0], std::vector<float>(h, h + n_embd) });
+                h = verify_h[0].data() + (size_t) k * n_embd;
+            }
+            std::copy(h, h + n_embd, pending_h[0].begin());
+            return true;
+        }
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -2332,6 +2414,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            if (!deferred.empty()) {
+                deferred_trim(dp.pos0);
+                deferred_add_to_batch();
+            }
+
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
@@ -2362,6 +2449,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            deferred.clear();
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2476,7 +2564,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-        if (dev_rows) {
+        if (dev_rows && !verify_host) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
@@ -2490,6 +2578,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
+        }
+
+        // the saved MTP memory must not miss the deferred tokens
+        if (!deferred.empty()) {
+            const_cast<common_speculative_impl_draft_mtp *>(this)->deferred_flush(std::numeric_limits<llama_pos>::max());
         }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
@@ -2508,6 +2601,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        deferred.clear();
     }
 };
 
