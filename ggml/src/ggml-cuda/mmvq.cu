@@ -1350,10 +1350,11 @@ static void mul_mat_vec_q_moe_launch(
 
 // vec_dot_mxfp4_q8_1 with aligned loads of the weights. A block has 17 bytes, so its data has no alignment and
 // vec_dot_mxfp4_q8_1 needs 9 loads of one byte per thread. The result is the same bit for bit.
-// load == 1: 3 loads of 4 bytes and the exponent, load == 2: 2 loads of 16 bytes, which hold the whole block.
+// load == 0: byte loads, load == 1: 3 loads of 4 bytes and the exponent, load == 2: 2 loads of 16 bytes, which hold the whole block.
+// The result is d*sumi.
 template <int load>
-static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
-        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ void vec_dot_mxfp4_q8_1_parts(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs, float & d, int & sumi) {
     static_assert(VDR_MXFP4_Q8_1_MMVQ == 2, "bad vdr");
     const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
     const int         * q8  = (const int *) bq8_1->qs + iqs;
@@ -1361,7 +1362,11 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
     // every load has at least one byte of the block, so nothing is read outside of the allocation
     uint32_t q[2];
     uint32_t e;
-    if constexpr (load == 1) {
+    if constexpr (load == 0) {
+        q[0] = get_int_b1(bq4->qs, iqs);
+        q[1] = get_int_b1(bq4->qs, iqs + 1);
+        e    = bq4->e;
+    } else if constexpr (load == 1) {
         const uintptr_t  a  = (uintptr_t) bq4->qs + 4*iqs;
         const uint32_t * a0 = (const uint32_t *) (a & ~(uintptr_t) 3);
         const uint32_t * a2 = (const uint32_t *) ((a + 7) & ~(uintptr_t) 3); // a0 + 1 if a is aligned
@@ -1392,7 +1397,7 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
         e    = (word(oe/4) >> (8*(oe & 3))) & 0xFF;
     }
 
-    int sumi = 0;
+    sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
         const int2 v = get_int_from_table_16(q[l], kvalues_mxfp4);
@@ -1401,7 +1406,15 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
 
-    const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(bq8_1->ds);
+    d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(bq8_1->ds);
+}
+
+template <int load>
+static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float d;
+    int   sumi;
+    vec_dot_mxfp4_q8_1_parts<load>(vbq, bq8_1, kbx, iqs, d, sumi);
     return d * sumi;
 }
 
@@ -1409,7 +1422,8 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_aligned(
 // mul_mat_vec_q: no shared memory, the q8_1 loads are shared by the rows, and short rows leave fewer threads idle.
 // The partial sums are added in the order of mul_mat_vec_q, so the result is the same bit for bit.
 // load: see vec_dot_mxfp4_q8_1_aligned, 0 = vec_dot of mul_mat_vec_q
-template <ggml_type type, int rows_per_warp, int load = 0>
+// half_tail: the last iteration of a row needs only half of the threads (e.g. K = 768), so it computes two rows at once
+template <ggml_type type, int rows_per_warp, int load = 0, bool half_tail = false>
 __launch_bounds__(4*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_q_volta(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const float * x_bias_ptr, float * dst_ptr,
@@ -1475,8 +1489,11 @@ static __global__ void mul_mat_vec_q_volta(
         part[i][nparts - 1] = last;
     };
 
+    static_assert(!half_tail || (type == GGML_TYPE_MXFP4 && rows_per_warp % 2 == 0), "half_tail is only for pairs of MXFP4 rows");
+    const int blocks_full = half_tail ? blocks_per_row_x - blocks_per_iter/2 : blocks_per_row_x;
+
     int iter = 0;
-    for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter, ++iter) {
+    for (int kbx = lane / (qi/vdr); kbx < blocks_full; kbx += blocks_per_iter, ++iter) {
         const int kby = kbx * (qk/QK8_1);
 #pragma unroll
         for (int i = 0; i < rows_per_warp; ++i) {
@@ -1487,6 +1504,30 @@ static __global__ void mul_mat_vec_q_volta(
             }
             rotate(i, acc);
         }
+    }
+    if constexpr (half_tail) {
+        // lanes 0-15: row i, lanes 16-31: row i + 1, whose terms go to lanes 0-15, where mul_mat_vec_q adds them
+        const int kbx = blocks_full + (lane % (WARP_SIZE/2)) / (qi/vdr);
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; i += 2) {
+            const int row  = i + lane / (WARP_SIZE/2);
+            float     d    = 0.0f;
+            int       sumi = 0;
+            if (row0 + row < nrows_dst) {
+                vec_dot_mxfp4_q8_1_parts<load>(vx, &y[kbx * (qk/QK8_1)], kbx_offset + row*stride_row_x + kbx, kqs, d, sumi);
+            }
+            float       acc0  = part[i + 0][0];
+            float       acc1  = part[i + 1][0];
+            const float d1    = __shfl_xor_sync(0xFFFFFFFF, d,    WARP_SIZE/2, WARP_SIZE);
+            const int   sumi1 = __shfl_xor_sync(0xFFFFFFFF, sumi, WARP_SIZE/2, WARP_SIZE);
+            if (lane < WARP_SIZE/2) {
+                acc0 += d  * sumi;
+                acc1 += d1 * sumi1;
+            }
+            rotate(i + 0, acc0);
+            rotate(i + 1, acc1);
+        }
+        ++iter;
     }
     // complete the last turn, then part[i][w] is the sum of warp w
     for (; iter % nparts != 0; ++iter) {
@@ -1558,6 +1599,15 @@ static int mmvq_volta_mxfp4_load() {
         return value;
     }();
     return load;
+}
+
+// GGML_CUDA_VOLTA_MXFP4_TAIL=1: mul_mat_vec_q_volta computes the half empty last iteration of two rows at once, 0 = default
+static bool mmvq_volta_mxfp4_tail() {
+    static const bool tail = [] {
+        const char * env = getenv("GGML_CUDA_VOLTA_MXFP4_TAIL");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return tail;
 }
 
 template <ggml_type type>
@@ -1693,6 +1743,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
             };
             if constexpr (type == GGML_TYPE_MXFP4) {
                 const int load = mmvq_volta_mxfp4_load();
+                if (rows_per_warp % 2 == 0 && blocks_per_row_x % blocks_per_iter_1warp == blocks_per_iter_1warp/2 && mmvq_volta_mxfp4_tail()) {
+                    switch (10*load + rows_per_warp) {
+                        case  2: launch(mul_mat_vec_q_volta<type, 2, 0, true>); break;
+                        case  4: launch(mul_mat_vec_q_volta<type, 4, 0, true>); break;
+                        case 12: launch(mul_mat_vec_q_volta<type, 2, 1, true>); break;
+                        case 14: launch(mul_mat_vec_q_volta<type, 4, 1, true>); break;
+                        case 22: launch(mul_mat_vec_q_volta<type, 2, 2, true>); break;
+                        case 24: launch(mul_mat_vec_q_volta<type, 4, 2, true>); break;
+                        default: GGML_ABORT("fatal error");
+                    }
+                    return;
+                }
                 if (load > 0) {
                     switch (10*load + rows_per_warp) {
                         case 11: launch(mul_mat_vec_q_volta<type, 1, 1>); break;
