@@ -432,6 +432,9 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // full-cache context only: reserve a graph over at most n_kv_max cells
+    void limit_n_kv(uint32_t n_kv_max);
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

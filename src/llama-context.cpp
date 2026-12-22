@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1159,6 +1160,12 @@ void llama_context::sched_reserve() {
         }
     }
 
+    // the buffers already fit the graph with the indexer, end with the plan that a new prompt needs
+    reserve_no_indexer = false;
+    if (reserve_n_kv_no_indexer() > 0 && !graph_reserve_indexer(true)) {
+        throw std::runtime_error("failed to allocate compute buffers without the indexer");
+    }
+
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
         ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -2124,6 +2131,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+
+    reserve_update_indexer(mctx);
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -3417,6 +3426,69 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     return gf;
+}
+
+uint32_t llama_context::reserve_n_kv_no_indexer() const {
+    static const bool disabled = getenv("LLAMA_RESERVE_INDEXER_DISABLE") != nullptr;
+
+    if (disabled || model.arch != LLM_ARCH_NEMOCHONK || !memory || cparams.training || moe_cache || model.no_alloc()) {
+        return 0;
+    }
+
+    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
+    if (!mem || !mem->get_mem_idx() || mem->get_mem_idx()->get_size() <= model.hparams.indexer_top_k) {
+        return 0;
+    }
+
+    return model.hparams.indexer_top_k;
+}
+
+ggml_cgraph * llama_context::graph_reserve_indexer(bool no_indexer) {
+    auto mctx = memory->init_full();
+    if (!mctx) {
+        return nullptr;
+    }
+
+    if (no_indexer) {
+        const uint32_t n_kv_max = reserve_n_kv_no_indexer();
+        auto * hctx = static_cast<llama_memory_hybrid_idx_context *>(mctx.get());
+        const_cast<llama_kv_cache_context *>(hctx->get_attn())->limit_n_kv(n_kv_max);
+        const_cast<llama_kv_cache_context *>(hctx->get_idx ())->limit_n_kv(n_kv_max);
+    }
+
+    const uint32_t n_seqs   = cparams.n_seq_max;
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+    auto * gf = graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx.get());
+    if (gf) {
+        reserve_no_indexer = no_indexer;
+    }
+
+    return gf;
+}
+
+void llama_context::reserve_update_indexer(const llama_memory_context_i * mctx) {
+    const uint32_t n_kv_max = reserve_n_kv_no_indexer();
+    if (n_kv_max == 0) {
+        return;
+    }
+
+    const auto * hctx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx);
+    if (!hctx || !hctx->get_idx()) {
+        return;
+    }
+
+    const bool no_indexer = hctx->get_idx()->get_n_kv() <= n_kv_max;
+    if (no_indexer == reserve_no_indexer) {
+        return;
+    }
+
+    LLAMA_LOG_DEBUG("%s: reserving the graph %s the indexer\n", __func__, no_indexer ? "without" : "with");
+
+    // on failure the allocation of the graph itself reserves again and reports the error
+    if (!graph_reserve_indexer(no_indexer)) {
+        LLAMA_LOG_WARN("%s: failed to reserve the graph\n", __func__);
+    }
 }
 
 llm_graph_params llama_context::graph_params(

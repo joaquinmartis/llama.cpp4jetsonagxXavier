@@ -444,6 +444,21 @@ private:
 
     bool sched_need_reserve = true;
 
+    // NemoChonk leaves the indexer out of the graph while the used cells fit in its top-k
+    // the scheduler holds the plan of one topology, and a graph with the other one replaces the worst case by its own
+    // sizes: then every ubatch that uses more cells reallocates, which waits for all the devices
+    // so keep a worst case per topology, and change it only when the topology changes
+    bool reserve_no_indexer = false; // the topology of the current plan
+
+    // the most cells of a graph without the indexer, 0 if the topology does not change
+    uint32_t reserve_n_kv_no_indexer() const;
+
+    // reserve the worst case of one topology
+    ggml_cgraph * graph_reserve_indexer(bool no_indexer);
+
+    // change the plan if the next graph has the other topology
+    void reserve_update_indexer(const llama_memory_context_i * mctx);
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
