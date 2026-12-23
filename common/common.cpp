@@ -2697,9 +2697,18 @@ common_prompt_split::common_prompt_split() {
         }
         table.emplace_back(n_tokens, n_parts);
     }
+    if (const char * env_taper = getenv("LLAMA_PROMPT_SPLIT_TAPER")) {
+        const int percent = atoi(env_taper);
+        if (percent < 50 || percent > 100) {
+            LOG_WRN("%s: LLAMA_PROMPT_SPLIT_TAPER must be 50 to 100, using 100\n", __func__);
+        } else {
+            taper = percent/100.0f;
+        }
+    }
 }
 
 void common_prompt_split::reset() {
+    n_part = 0;
     size   = 0;
     n_plan = 0;
     n_max  = 0;
@@ -2719,10 +2728,20 @@ int32_t common_prompt_split::next(int32_t n_left, int32_t n_ubatch) {
                 }
             }
         }
-        n_parts = std::max(n_parts, (n_left + n_ubatch - 1)/n_ubatch);
-        size    = (n_left + n_parts - 1)/n_parts;
+        n_part = std::max(n_parts, (n_left + n_ubatch - 1)/n_ubatch);
+        size   = (n_left + n_part - 1)/n_part;
     }
-    const int32_t res = std::min(size, n_left);
+    int32_t res = std::min(size, n_left);
+    if (taper < 1.0f) {
+        // never under the size of equal parts, so the next ones always fit in n_ubatch
+        float sum = 0.0f;
+        for (int32_t i = 0; i < n_part; ++i) {
+            sum = sum*taper + 1.0f;
+        }
+        res = std::max((n_left + n_part - 1)/n_part, (int32_t) std::ceil(n_left/sum));
+        res = std::min({ res, n_left, n_ubatch });
+        n_part--;
+    }
     n_plan = n_left - res;
     n_max  = std::max(n_max, res);
     return res;
