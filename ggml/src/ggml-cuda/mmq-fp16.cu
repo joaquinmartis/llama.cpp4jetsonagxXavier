@@ -585,6 +585,19 @@ static mmq_fp16_tiles mmq_fp16_get_tiles(const ggml_tensor * src0) {
     return tiles;
 }
 
+// GGML_CUDA_VOLTA_MMQ_FP16_MIN=N: use the kernels from N tokens on. By default they are used with more than 32 tokens and more than 2 columns
+// per expert on average, that is with 103 tokens or more for 10 of 512 experts. MMVQ and MMQ take fewer tokens.
+// With few tokens most experts have 1 to 4 columns, so the list of tiles should have an entry for DP4A.
+// It is read for each operation, so that test-backend-ops can compare values without loading the weights again.
+static bool mmq_fp16_enough_tokens(const ggml_tensor * src0, const ggml_tensor * ids) {
+    const char * env = getenv("GGML_CUDA_VOLTA_MMQ_FP16_MIN");
+    const int    n   = env != nullptr ? atoi(env) : 0;
+    if (n > 0) {
+        return ids->ne[1] >= n;
+    }
+    return ids->ne[1] > 32 && ids->ne[0]*ids->ne[1] > 2*src0->ne[2];
+}
+
 bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     const int env = mmq_fp16_env();
     if (env == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA || (env > 0 && cc >= GGML_CUDA_CC_TURING)) {
@@ -596,7 +609,7 @@ bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor *
         src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
         src1->ne[1]*src1->ne[2] <= 65535*(int64_t) 16 && src1->ne[2] <= 65535 &&
         (uintptr_t) src1->data % 16 == 0 && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && dst->nb[2] == dst->ne[1]*dst->nb[1] &&
-        ids->ne[1] > 32 && ids->ne[0]*ids->ne[1] > 2*src0->ne[2]; // MMVQ and MMQ are for few columns per expert
+        mmq_fp16_enough_tokens(src0, ids);
 }
 
 void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,

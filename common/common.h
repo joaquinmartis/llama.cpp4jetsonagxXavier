@@ -1397,6 +1397,9 @@ struct common_prompt_checkpoint {
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
+    // inside of the new text of a turn, not at the end or the start of a turn: the first one to erase when there is no room
+    bool is_mid = false;
+
     llama_pos pos_min;
     llama_pos pos_max;
 

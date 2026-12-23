@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <utility>
 
@@ -720,7 +721,8 @@ struct test_mul_mat_id_capture : public test_mul_mat_id {
             order[i] = i;
         }
         // every token takes the experts with the most columns left, that always gives different experts per token
-        std::vector<std::vector<int32_t>> rows(n);
+        // the tokens of the file, of which the first n are used
+        std::vector<std::vector<int32_t>> rows(std::accumulate(count.begin(), count.end(), int64_t(0))/n_used);
         for (auto & row : rows) {
             std::shuffle(order.begin(), order.end(), rng);
             std::stable_sort(order.begin(), order.end(), [&](int32_t x, int32_t y) { return left[x] > left[y]; });
@@ -770,6 +772,9 @@ static void add_moe_capture_tests(std::vector<std::unique_ptr<test_case>> & test
         GGML_ASSERT((int) count.size() == n_mats && sep == ":");
         if (const char * env_m = getenv("GGML_TEST_MOE_CAPTURE_M")) { // fewer rows, to get the time that does not depend on them
             m = std::max(atoi(env_m), 1);
+        }
+        if (const char * env_tokens = getenv("GGML_TEST_MOE_CAPTURE_TOKENS")) { // only some of the tokens, for the time of a short prompt
+            n = std::min(std::max(atoi(env_tokens), 1), n);
         }
         const bool bcast = name.find("_down") == std::string::npos; // up and gate have the same input for all experts of a token
         test_cases.emplace_back(new test_mul_mat_id_capture(GGML_TYPE_MXFP4, n_used, bcast, m, n, k, i_line + 1, count));

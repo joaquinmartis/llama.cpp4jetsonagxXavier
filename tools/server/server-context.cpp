@@ -1215,6 +1215,50 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // a rejected draft costs more than a token without a draft, so there are no drafts for a while when few of them are accepted
+    // LLAMA_SPEC_MIN_ACCEPT=0.6: lowest acceptance to go on with the drafts, measured over 64 draft tokens. 0 = never stop (default)
+    struct speculative_gate {
+        static constexpr int N_WINDOW    = 64;
+        static constexpr int N_PROBE     = 32; // window after a pause
+        static constexpr int N_PAUSE_MIN = 256;
+        static constexpr int N_PAUSE_MAX = 2048;
+
+        float min_accept = [] {
+            const char * env = getenv("LLAMA_SPEC_MIN_ACCEPT");
+            return env ? (float) atof(env) : 0.0f;
+        }();
+        int n_window   = N_WINDOW;
+        int n_draft    = 0;
+        int n_accepted = 0;
+        int n_pause    = 0; // tokens left without drafts
+        int n_next     = N_PAUSE_MIN;
+
+        bool is_paused() const {
+            return n_pause > 0;
+        }
+
+        void on_token() {
+            n_pause = std::max(n_pause - 1, 0);
+        }
+
+        // returns true if a pause starts
+        bool update(size_t n_draft_cur, size_t n_accepted_cur) {
+            n_draft    += n_draft_cur;
+            n_accepted += n_accepted_cur;
+            if (min_accept <= 0.0f || n_draft < n_window) {
+                return false;
+            }
+            const bool pause = n_accepted < min_accept*n_draft;
+            n_window = pause ? N_PROBE : N_WINDOW;
+            n_pause  = pause ? n_next : 0;
+            n_next   = pause ? std::min(2*n_next, N_PAUSE_MAX) : N_PAUSE_MIN;
+            n_draft    = 0;
+            n_accepted = 0;
+            return pause;
+        }
+    };
+    speculative_gate spec_gate;
+
     // checkpoints whose state is in a snapshot of ctx_tgt, see materialize_snapshots()
     std::array<std::weak_ptr<common_prompt_checkpoint>, LLAMA_STATE_SNAPSHOT_N_BUF> snapshot_owner;
 
@@ -1726,6 +1770,12 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                // complete the memory of the draft context while nobody waits: the prompt cache saves it later
+                if (spec && ctx_dft != nullptr) {
+                    std::vector<uint8_t> unused;
+                    common_speculative_get_state(spec.get(), id_slot, unused);
+                }
+
                 n_slot_release++;
                 queue_tasks.pop_deferred_tasks(id_slot);
             };
@@ -2994,21 +3044,47 @@ private:
         return true;
     }
 
+    // a checkpoint inside of the new text of a turn is not worth the copy if the one at the end of the prompt has to take its place
+    bool has_room_for_mid(const server_slot & slot) const {
+        const auto & checkpoints = slot.prompt.checkpoints;
+        const auto n_turn = std::count_if(checkpoints.begin(), checkpoints.end(), [](const auto & ckpt) { return !ckpt->is_mid; });
+        return n_turn + 1 < params_base.n_ctx_checkpoints;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // i_buf: keep the state in this snapshot on the devices until materialize_snapshots(), -1 to copy it to host memory now
     // logits: (optional) of the last token of the prompt
-    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr) {
-        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+    // is_mid: the checkpoint is not at the start or the end of a turn
+    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr, bool is_mid = false) {
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+
+        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+        // before making room, the new checkpoint does not need more of it
+        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+            if ((*it)->n_tokens == n_tokens_new) {
+                SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                is_mid = is_mid && (*it)->is_mid;
+                it = slot.prompt.checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // the checkpoints of the current task, of the last min-step tokens, the oldest one and the last one of the turns before are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            bool has_prev = false;
 
             int64_t next = n_tokens_new;
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
                 const auto & cur = **it;
 
+                const bool is_prev = !has_prev && !cur.is_mid && cur.id_task != id_task;
+                has_prev = has_prev || is_prev;
+
                 const bool keep =
+                    is_prev ||
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
@@ -3028,41 +3104,34 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // an edited message goes back to the end of the turn before it, so the ones inside of a turn go first
+            auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), [](const auto & ckpt) { return ckpt->is_mid; });
+            if (it == slot.prompt.checkpoints.end()) {
+                it = slot.prompt.checkpoints.begin();
+            }
+            const auto & cur = **it;
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+            SLT_WRN(slot, "erasing %s context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n", cur.is_mid ? "mid-turn" : "old",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
-
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if ((*it)->n_tokens == n_tokens_new) {
-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            slot.prompt.checkpoints.erase(it);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
+        cur.is_mid  = is_mid;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+        cur.update_pos(n_tokens_new, pos_min, pos_max);
 
         if (logits != nullptr) {
             cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
         }
-        if (i_buf >= 0 && ctx_dft == nullptr) {
+        if (i_buf >= 0 && can_snapshot()) {
             materialize_snapshot(i_buf);
             cur.snapshot_id = llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             if (cur.snapshot_id != 0) {
@@ -3072,9 +3141,10 @@ private:
         if (cur.snapshot_id == 0) {
             cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
+        // before the memory of the draft context, that can lack the last tokens until this call
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -3082,6 +3152,15 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+    }
+
+    // the memory of a MTP context has no recurrent state, so its part of a checkpoint is small and always in host memory
+    bool can_snapshot() const {
+        if (ctx_dft == nullptr) {
+            return true;
+        }
+        const auto & types = params_base.speculative.types;
+        return std::all_of(types.begin(), types.end(), [](auto t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
     }
 
     // the state of the checkpoint is only on the devices
@@ -3119,7 +3198,7 @@ private:
 
     // allocate the snapshots at load time: during a prompt the allocation would wait for the devices
     void reserve_snapshots() {
-        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || ctx_dft != nullptr ||
+        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || !can_snapshot() ||
                 (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
             return;
         }
@@ -3206,7 +3285,7 @@ private:
         materialize_snapshots();
 
         // checkpoint at the end of the answer, it is used if the next message is edited later
-        if (ctx_dft != nullptr || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+        if (!can_snapshot() || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
             return;
         }
         for (auto & slot : slots) {
@@ -3249,14 +3328,25 @@ private:
             return;
         }
 
+        // do not wait for the copy of a checkpoint inside of a turn, it is the first one to erase anyway
+        const int i_buf = snapshot_next_buf();
+        if (snapshot_is_pending(i_buf)) {
+            const auto cur = snapshot_owner[i_buf].lock();
+            if (cur->is_mid) {
+                for (auto & other : slots) {
+                    other.prompt.checkpoints.remove(cur);
+                }
+            }
+        }
+
         const float * logits = can_use_ckpt_logits(slot) ? llama_get_logits_ith(ctx_tgt, tok_idx) : nullptr;
 
-        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, snapshot_next_buf(), logits);
+        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, i_buf, logits);
     }
 
-    // the draft model and the sampling on the device need the decode of the last token
+    // the sampling on the device and most drafts need the decode of the last token, for MTP its row is in the state of the checkpoint
     bool can_use_ckpt_logits(const server_slot & slot) const {
-        return params_base.checkpoint_tail == 0 && ctx_dft == nullptr && !spec && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+        return params_base.checkpoint_tail == 0 && (spec ? ctx_dft != nullptr && can_snapshot() : ctx_dft == nullptr) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
             !slot.task->params.sampling.backend_sampling && !slot.task->is_parent() && !slot.task->is_child() && slot.task->n_tokens_shared == 0 &&
             lora_all_alora(slot.lora) == false && !slot.need_embd();
     }
@@ -3405,11 +3495,12 @@ private:
         n_written = 0;
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
+        // first the speculative state: it completes the memory of the draft context
+        common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (ctx_dft != nullptr) {
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
-        common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
             return true;
         }
@@ -4383,7 +4474,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = spec_gate.is_paused() ? 0 : slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4452,7 +4543,7 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + common_speculative_n_keep(spec.get()), -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
@@ -4907,6 +4998,10 @@ private:
                         slot.state = SLOT_STATE_GENERATING;
                         n_empty_consecutive = 0;
 
+                        if (slot.can_speculate()) {
+                            common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                        }
+
                         sample_next(slot, -1);
                         return;
                     }
@@ -5171,15 +5266,30 @@ private:
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
+                    // the first batch starts at the end of the turn before, the last few tokens are the end of this prompt
+                    const bool is_mid_turn = !is_user_start && n_tokens_start != (int32_t) slot.stats.n_prompt_cached &&
+                        slot.task->n_tokens() - n_tokens_start > std::max(checkpoint_tail, 4);
+                    if (do_checkpoint && is_mid_turn && !has_room_for_mid(slot)) {
+                        do_checkpoint = false;
+                    }
+
+                    // the state was just restored from this checkpoint
+                    if (do_checkpoint && !slot.prompt.checkpoints.empty()) {
+                        const auto & last = *slot.prompt.checkpoints.back();
+                        if (last.n_tokens == n_tokens_start && last.pos_min == pos_min && last.pos_max == pos_max) {
+                            do_checkpoint = false;
+                        }
+                    }
+
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     int i_buf = -1;
-                    if (do_checkpoint && checkpoint_tail == 0 && ctx_dft == nullptr) {
+                    if (do_checkpoint && checkpoint_tail == 0 && can_snapshot()) {
                         i_buf = snapshot_buf_mid(slot);
                         do_checkpoint = i_buf >= 0;
                     }
                     if (do_checkpoint) {
-                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, i_buf);
+                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, i_buf, nullptr, is_mid_turn);
                     }
                 }
 
@@ -5496,6 +5606,7 @@ private:
         const int64_t t_now = ggml_time_us();
 
         slot.stats.n_gen += 1;
+        spec_gate.on_token();
 
         if (slot.stats.n_gen == 1) {
             slot.stats.update_prompt_last();
@@ -5536,7 +5647,7 @@ private:
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // the devices of the first layers and the network are idle while the last device computes the token
-        if (params_base.checkpoint_tail == 0 && n_batch_tokens <= (int32_t) slots.size()) {
+        if (params_base.checkpoint_tail == 0 && n_batch_tokens <= (int32_t) slots.size()*(1 + (spec ? common_speculative_n_max(spec.get()) : 0))) {
             prefetch_snapshot();
         }
 
@@ -5712,6 +5823,9 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+            if (spec_gate.update(n_draft, n_accepted)) {
+                SLT_INF(slot, "draft acceptance is below %.2f, no drafts for the next %d tokens\n", spec_gate.min_accept, spec_gate.n_pause);
+            }
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
