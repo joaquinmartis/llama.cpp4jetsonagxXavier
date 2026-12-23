@@ -750,7 +750,7 @@ static bool rpc_overlap() {
 }
 
 static constexpr size_t RPC_OVERLAP_MIN_SIZE  = 1024*1024;
-static constexpr auto   RPC_OVERLAP_HOLD_TIME = std::chrono::milliseconds(50);
+static constexpr auto   RPC_OVERLAP_HOLD_TIME = std::chrono::milliseconds(100);
 
 // the response does not depend on the graphs or on the data of the tensors
 static bool rpc_cmd_is_question(rpc_cmd cmd) {
