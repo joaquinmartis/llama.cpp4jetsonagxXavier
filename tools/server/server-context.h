@@ -7,6 +7,8 @@
 #include "json.h"
 
 #include <cstddef>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -155,7 +157,22 @@ private:
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session = {});
+            const common_chat_session & chat_session = {},
+            const json & chat_body = nullptr);
+
+    // see --pre-read: after the response, read the prompt of the next turn up to the new user message
+    struct pre_read_job {
+        json                 body;            // of the chat request
+        std::map<int, float> lora;
+        bool                 dropped = false; // the client does not send the reasoning back
+        bool                 unknown = false; // no request has shown yet if it does
+    };
+    std::shared_ptr<pre_read_job> pre_read_init(const json & chat_body, const task_params & params);
+    void pre_read_post(const pre_read_job & job, const server_task_result_cmpl_final & res);
+    // hashes of the last responses that had reasoning, to see if the clients send it back
+    std::mutex         mutex_pre_read;
+    std::deque<size_t> pre_read_reasoning;
+
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

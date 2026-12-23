@@ -1727,6 +1727,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_TAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--pre-read"}, "N",
+        string_format("after a chat response, read the start of the next turn (the response as the chat template renders it later) while the server is idle, "
+            "in batches of N tokens (default: %d, 0 = off)\n"
+            "it helps models that cannot rewind their state when the client does not send the reasoning back. "
+            "A new request waits for one batch at most. Set \"pre_read\": false in a request to skip it", params.pre_read),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("pre-read must not be negative");
+            }
+            params.pre_read = value;
+        }
+    ).set_env("LLAMA_ARG_PRE_READ").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--pre-read-dropped"},
+        "with --pre-read, assume from the first turn that the client does not send the reasoning back. "
+        "By default the server waits until a request shows it. If the assumption is wrong, the next turn reads the reasoning again",
+        [](common_params & params) {
+            params.pre_read_dropped = true;
+        }
+    ).set_env("LLAMA_ARG_PRE_READ_DROPPED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
