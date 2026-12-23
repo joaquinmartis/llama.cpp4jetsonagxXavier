@@ -176,6 +176,9 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
 
+    // the nodes of x first, so that the backend can fuse the ones from the window to the convolution without graph_optimize (RPC)
+    ggml_build_forward_expand(gf, x);
+
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);

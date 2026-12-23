@@ -1511,7 +1511,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         }
     }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && (ggml_cuda_ssm_conv_state_split() == 0 || tail->ne[1] > n_t)) || cat->ne[3] != 1 ||
         hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
         x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
         silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
@@ -1535,8 +1535,17 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     if (hist->data != store->data || hist->nb[1] != store->nb[1] || hist->nb[2] != store->nb[2]) {
         return 0;
     }
+    // see ggml_cuda_try_fuse_ssm_conv_state
+    const bool use_scratch = ggml_cuda_tensors_overlap(silu, x);
+    if (use_scratch) {
+        for (const ggml_tensor * src : { hist, cols, x, w, store, (const ggml_tensor *) silu }) {
+            if (ggml_cuda_tensors_overlap(cat, src)) {
+                return 0;
+            }
+        }
+    }
     for (const ggml_tensor * src : { hist, cols, x, w }) {
-        if (ggml_cuda_tensors_overlap(silu, src) || (src != hist && ggml_cuda_tensors_overlap(store, src))) {
+        if ((src != x && ggml_cuda_tensors_overlap(silu, src)) || (src != hist && ggml_cuda_tensors_overlap(store, src))) {
             return 0;
         }
     }
@@ -1557,7 +1566,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     args.store_ss = store->nb[2]/sizeof(float);
     args.n_dst    = n_dst;
 
-    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu, use_scratch ? (float *) cat->data : nullptr);
     return n - 1;
 }
 
