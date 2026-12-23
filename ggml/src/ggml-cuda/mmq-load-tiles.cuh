@@ -2037,7 +2037,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-// Unpack Q6_P and Q5_P into the Q8_0 SRAM layout (256 weights/block = MMQ_ITER_K), a thread writes the 32 values of a group and their scale.
+// Unpack Q6_P and Q5_P into the Q8_1 SRAM layout (256 weights/block = MMQ_ITER_K), a thread writes the 32 values of a group and their scale and offset.
 template <ggml_type type, typename block_t, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_qp(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
@@ -2049,16 +2049,16 @@ template <ggml_type type, typename block_t, int J, bool fallback> static __devic
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     int   * x_qs = (int   *)  x_tile;
-    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+    half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
 #else
-    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q5_1, I);
     int   * x_qs = (int   *)  x_tile;
-    float * x_df = (float *) (x_qs + txs.qs);
+    half2 * x_dm = (half2 *) (x_qs + txs.qs);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
     constexpr int groups = QK_K / QK8_1; // one thread per group
     constexpr int nrows  = warp_size / groups;
-    static_assert(MMQ_ITER_K == QK_K && groups * QI8_0 == 2 * MMQ_TILE_NE_K, "one block per iteration is needed");
+    static_assert(MMQ_ITER_K == QK_K && groups * QI8_1 == 2 * MMQ_TILE_NE_K, "one block per iteration is needed");
 
     const int t = threadIdx.x % groups;
 
@@ -2072,20 +2072,23 @@ template <ggml_type type, typename block_t, int J, bool fallback> static __devic
 
         const block_t * bxi = (const block_t *) x + kbx0 + i*stride;
 
-        int v[QI8_0];
+        int v[QI8_1];
         ggml_cuda_qp_unpack(bxi, t, v);
+        const uint32_t dz = bxi->dz[t];
+        const float    d  = ggml_cuda_qp_scale(dz);
+        const half2    dm = make_half2(d, d*ggml_cuda_qp_zero(bxi, dz));
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         int * row = x_qs + i*sram_stride;
-        x_df[i*sram_stride                           + t] = bxi->d[t];
+        x_dm[i*sram_stride                           + t] = dm;
 #else
         int * row = x_qs + i*(2*MMQ_TILE_NE_K + 1);
-        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + t] = bxi->d[t];
+        x_dm[i*(2*MMQ_TILE_NE_K/QI8_1) + i/(QI8_1/2) + t] = dm;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
 #pragma unroll
-        for (int j = 0; j < QI8_0; ++j) {
-            row[QI8_0*t + j] = v[j];
+        for (int j = 0; j < QI8_1; ++j) {
+            row[QI8_1*t + j] = v[j];
         }
     }
 }

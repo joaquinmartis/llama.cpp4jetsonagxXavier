@@ -2647,19 +2647,72 @@ void ggml_unpack_q5_p(const block_q5_p * GGML_RESTRICT x, int8_t * GGML_RESTRICT
     }
 }
 
-// the scale is for the int8_t values
-static ggml_half qp_quantize_group(const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT l, int nbits) {
-    const int nmax  = 1 << (nbits - 1);
-    const int shift = 8 - nbits;
-
-    const float     scale = make_qx_quants(32, nmax, x, l, 1, NULL);
-    const ggml_half d     = GGML_FP32_TO_FP16(scale/(1 << shift));
-    // the values for the rounded scale
-    const float df = GGML_FP16_TO_FP32(d)*(1 << shift);
-    for (int i = 0; i < 32; i++) {
-        l[i] = df != 0.0f ? MAX(-nmax, MIN(nmax - 1, nearest_int(x[i]/df))) : 0;
-    }
+float ggml_qp_scale(const uint16_t dz) {
+    const uint32_t u = QP_SCALE_BITS(dz);
+    float d;
+    memcpy(&d, &u, sizeof(d));
     return d;
+}
+
+// Finds the scale and the zero point with the smallest squared error. A scale of 32 values has few candidates: the codes are 1/32 apart.
+static uint16_t qp_quantize_group(const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT l, int nbits) {
+    const int   nmax  = 1 << (nbits - 1);
+    const float fmin  = (float) -nmax;
+    const float fmax  = (float) (nmax - 1);
+    const float steps = (float) (1 << (8 - nbits)); // d is for the int8_t values, a step is 4*d or 8*d
+
+    float lo = x[0];
+    float hi = x[0];
+    for (int i = 1; i < 32; i++) {
+        lo = MIN(lo, x[i]);
+        hi = MAX(hi, x[i]);
+    }
+    memset(l, 0, 32);
+    // the zero point reaches 15.5 steps, for a group with an offset the scale has to be larger than for its range
+    const float d0 = MAX((hi - lo)/(2*nmax - 1), MAX(hi, -lo)/(nmax + 14.5f))/steps;
+    if (!(d0 > ggml_qp_scale(1 << 6)) || !isfinite(d0)) {
+        return 0; // 0, or values below 1e-7
+    }
+    uint32_t bits;
+    memcpy(&bits, &d0, sizeof(bits));
+    const int code0 = ((int) (bits >> 18) - (97 << 5));
+
+    const float round = 12582912.0f; // 1.5*2^23: x + round - round is x rounded to an integer
+    float best      = INFINITY;
+    int   best_code = 0;
+    int   best_z    = 0;
+    for (int code = MAX(1, code0 - 13); code <= MIN(1023, code0 + 3); code++) {
+        const float d  = ggml_qp_scale(code << 6)*steps;
+        const float id = 1.0f/d;
+        const int   zc = nearest_int(MAX(-32.0f, MIN(31.0f, (hi + lo)*id + 1.0f))); // in half steps
+        for (int z = MAX(-32, zc - 1); z <= MIN(31, zc + 1); z++) {
+            const float fz  = 0.5f*z;
+            float       err = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                const float v = x[i]*id - fz;
+                float       q = (v + round) - round;
+                q = q < fmin ? fmin : q;
+                q = q > fmax ? fmax : q;
+                const float e = v - q;
+                err += e*e;
+            }
+            err *= d*d;
+            if (err < best) {
+                best      = err;
+                best_code = code;
+                best_z    = z;
+            }
+        }
+    }
+    if (best == INFINITY) {
+        return 0; // the values are too large
+    }
+    const uint16_t dz = (uint16_t) ((best_code << 6) | (best_z & 63));
+    const float    id = 1.0f/(ggml_qp_scale(dz)*steps);
+    for (int i = 0; i < 32; i++) {
+        l[i] = MAX(-nmax, MIN(nmax - 1, nearest_int(x[i]*id - 0.5f*best_z)));
+    }
+    return dz;
 }
 
 void quantize_row_q6_p_ref(const float * GGML_RESTRICT x, block_q6_p * GGML_RESTRICT y, int64_t k) {
@@ -2668,7 +2721,7 @@ void quantize_row_q6_p_ref(const float * GGML_RESTRICT x, block_q6_p * GGML_REST
     for (int64_t i = 0; i < k/QK_K; i++) {
         for (int t = 0; t < QK_K/32; t++, x += 32) {
             int8_t l[32];
-            y[i].d[t] = qp_quantize_group(x, l, 6);
+            y[i].dz[t] = qp_quantize_group(x, l, 6);
             for (int j = 0; j < 2; j++) {
                 const uint32_t h = qp_get(l + 16*j + 12, 2);
                 y[i].qs[0][t][j] = qp_get(l + 16*j + 0, 2) | ((h >> 6) & 0x03030303);
@@ -2685,7 +2738,7 @@ void quantize_row_q5_p_ref(const float * GGML_RESTRICT x, block_q5_p * GGML_REST
     for (int64_t i = 0; i < k/QK_K; i++) {
         for (int t = 0; t < QK_K/32; t++, x += 32) {
             int8_t l[32];
-            y[i].d[t] = qp_quantize_group(x, l, 5);
+            y[i].dz[t] = qp_quantize_group(x, l, 5);
             const uint32_t h5 = qp_get(l + 20, 3);
             const uint32_t h6 = qp_get(l + 24, 3);
             const uint32_t h7 = qp_get(l + 28, 3);
@@ -2705,7 +2758,8 @@ void dequantize_row_q5_p(const block_q5_p * GGML_RESTRICT x, float * GGML_RESTRI
     for (int64_t i = 0; i < k/QK_K; i++, y += QK_K) {
         ggml_unpack_q5_p(&x[i], v);
         for (int j = 0; j < QK_K; j++) {
-            y[j] = GGML_FP16_TO_FP32(x[i].d[j/32])*v[j];
+            const uint16_t dz = x[i].dz[j/32];
+            y[j] = ggml_qp_scale(dz)*(v[j] + QP_ZERO(dz)*4);
         }
     }
 }
@@ -2724,7 +2778,8 @@ void dequantize_row_q6_p(const block_q6_p * GGML_RESTRICT x, float * GGML_RESTRI
     for (int64_t i = 0; i < k/QK_K; i++, y += QK_K) {
         ggml_unpack_q6_p(&x[i], v);
         for (int j = 0; j < QK_K; j++) {
-            y[j] = GGML_FP16_TO_FP32(x[i].d[j/32])*v[j];
+            const uint16_t dz = x[i].dz[j/32];
+            y[j] = ggml_qp_scale(dz)*(v[j] + QP_ZERO(dz)*2);
         }
     }
 }
@@ -5949,25 +6004,11 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_Q5_P:
             {
-                const block_q5_p * q = (const block_q5_p *) data;
-                for (size_t i = 0; i < nb; ++i) {
-                    for (int t = 0; t < QK_K/32; ++t) {
-                        if (!validate_fp16(q[i].d[t], i)) {
-                            return false;
-                        }
-                    }
-                }
+                // every scale is finite
             } break;
         case GGML_TYPE_Q6_P:
             {
-                const block_q6_p * q = (const block_q6_p *) data;
-                for (size_t i = 0; i < nb; ++i) {
-                    for (int t = 0; t < QK_K/32; ++t) {
-                        if (!validate_fp16(q[i].d[t], i)) {
-                            return false;
-                        }
-                    }
-                }
+                // every scale is finite
             } break;
         case GGML_TYPE_PTQ1_0:
             {

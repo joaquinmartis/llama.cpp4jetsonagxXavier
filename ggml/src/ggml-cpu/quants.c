@@ -660,11 +660,12 @@ void ggml_vec_dot_q5_p_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     for (int i = 0; i < n/QK_K; i++) {
         ggml_unpack_q5_p(&x[i], v);
         for (int t = 0; t < QK_K/32; t++, y++) {
+            const int z = QP_ZERO(x[i].dz[t])*4;
             int sumi = 0;
             for (int j = 0; j < 32; j++) {
-                sumi += v[32*t + j]*y->qs[j];
+                sumi += (v[32*t + j] + z)*y->qs[j];
             }
-            sumf += sumi*GGML_CPU_FP16_TO_FP32(x[i].d[t])*GGML_CPU_FP16_TO_FP32(y->d);
+            sumf += sumi*ggml_qp_scale(x[i].dz[t])*GGML_CPU_FP16_TO_FP32(y->d);
         }
     }
     *s = sumf;
@@ -689,11 +690,12 @@ void ggml_vec_dot_q6_p_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     for (int i = 0; i < n/QK_K; i++) {
         ggml_unpack_q6_p(&x[i], v);
         for (int t = 0; t < QK_K/32; t++, y++) {
+            const int z = QP_ZERO(x[i].dz[t])*2;
             int sumi = 0;
             for (int j = 0; j < 32; j++) {
-                sumi += v[32*t + j]*y->qs[j];
+                sumi += (v[32*t + j] + z)*y->qs[j];
             }
-            sumf += sumi*GGML_CPU_FP16_TO_FP32(x[i].d[t])*GGML_CPU_FP16_TO_FP32(y->d);
+            sumf += sumi*ggml_qp_scale(x[i].dz[t])*GGML_CPU_FP16_TO_FP32(y->d);
         }
     }
     *s = sumf;

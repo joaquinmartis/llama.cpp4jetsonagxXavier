@@ -70,7 +70,10 @@ GGML_API void dequantize_row_q8_K(const block_q8_K * GGML_RESTRICT x, float * GG
 GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
-// the values of a block as int8_t, x = d[i/32]*v[i]
+// the values of a block as int8_t, x = scale(dz[i/32])*(v[i] + zero(dz[i/32]))
+// scale and zero point of a group
+GGML_API float ggml_qp_scale(uint16_t dz);
+
 GGML_API void ggml_unpack_q5_p(const block_q5_p * GGML_RESTRICT x, int8_t * GGML_RESTRICT v);
 GGML_API void ggml_unpack_q6_p(const block_q6_p * GGML_RESTRICT x, int8_t * GGML_RESTRICT v);
 

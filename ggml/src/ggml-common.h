@@ -314,18 +314,22 @@ typedef struct {
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
-// Q6_P, Q5_P: 256 values with a scale for each 32, for GPUs where unpacking the bits of Q6_K takes longer than reading Q8_0.
-// The unpacked values are int8_t with the low 2 or 3 bits 0, so d*v is computed as for Q8_0. All of the parts are aligned.
+// Q6_P, Q5_P: 256 values with a scale and a zero point for each 32, for GPUs where unpacking the bits of Q6_K takes longer than reading Q8_0.
+// The unpacked values v are int8_t with the low 2 or 3 bits 0, x = d*(v + z). All of the parts are aligned.
+// dz has the exponent (5 bits) and the mantissa (5 bits) of the scale d and the zero point (6 bits, signed, in half steps):
+// the bits of d as a float are QP_SCALE_BITS(dz), z is QP_ZERO(dz) << 1 for Q6_P and << 2 for Q5_P.
 // Group t has 32 values. Word j of its words keeps values 4j to 4j + 3 in the high 6 (5) bits of its bytes. The low bits of the
 // bytes hold the other values, see ggml_unpack_q6_p and ggml_unpack_q5_p.
+#define QP_SCALE_BITS(dz) (((uint32_t) (dz) & 0xFFC0)*4096u + (97u << 23))
+#define QP_ZERO(dz)       ((int32_t) ((uint32_t) (dz) << 26) >> 26)
 typedef struct {
-    ggml_half d[QK_K/32];
+    uint16_t  dz[QK_K/32];
     uint32_t  qs[3][QK_K/32][2]; // 6.5 bpw
 } block_q6_p;
 static_assert(sizeof(block_q6_p) == 208, "wrong q6_p block size/padding");
 
 typedef struct {
-    ggml_half d[QK_K/32];
+    uint16_t  dz[QK_K/32];
     uint32_t  qs[2][QK_K/32][2]; // 5.5 bpw
     uint32_t  qh[QK_K/32];
 } block_q5_p;

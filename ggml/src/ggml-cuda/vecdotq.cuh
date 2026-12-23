@@ -1007,6 +1007,19 @@ static __device__ __forceinline__ void ggml_cuda_qp_unpack(const block_q5_p * x,
     v[7] = ggml_cuda_qp_select(0xC0C0C0C0, b.y << 6, w4 << 3) & 0xF8F8F8F8;
 }
 
+// the scale of a group and the zero point in units of the unpacked values
+static __device__ __forceinline__ float ggml_cuda_qp_scale(const uint32_t dz) {
+    return __uint_as_float(QP_SCALE_BITS(dz));
+}
+
+static __device__ __forceinline__ int ggml_cuda_qp_zero(const block_q6_p *, const uint32_t dz) {
+    return (int) (dz << 26) >> 25; // z*2
+}
+
+static __device__ __forceinline__ int ggml_cuda_qp_zero(const block_q5_p *, const uint32_t dz) {
+    return (int) (dz << 26) >> 24; // z*4
+}
+
 template <typename block_t>
 static __device__ __forceinline__ float vec_dot_qp_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1022,7 +1035,8 @@ static __device__ __forceinline__ float vec_dot_qp_q8_1(
     for (int i = 0; i < VDR_QP_Q8_1_MMVQ; ++i) {
         sumi = ggml_cuda_dp4a(v[i], get_int_b4(y->qs, i), sumi);
     }
-    return (float) x->d[t] * __low2float(y->ds) * sumi;
+    const uint32_t dz = x->dz[t];
+    return ggml_cuda_qp_scale(dz) * (__low2float(y->ds) * sumi + ggml_cuda_qp_zero(x, dz) * __high2float(y->ds));
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(

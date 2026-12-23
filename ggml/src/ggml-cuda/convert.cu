@@ -319,15 +319,17 @@ template <typename block_t, typename dst_t>
 static __global__ void dequantize_block_qp(const block_t * __restrict__ x, dst_t * __restrict__ y, const int64_t nb) {
     constexpr int blocks_per_warp = WARP_SIZE/(QK_K/32);
 
-    __shared__ int       vals[WARP_SIZE][8];
-    __shared__ ggml_half ds[WARP_SIZE];
+    __shared__ int   vals[WARP_SIZE][8];
+    __shared__ float dm[WARP_SIZE][2]; // scale and offset
 
     const int     lane = threadIdx.x;
     const int64_t ib0  = (int64_t) blockIdx.x*blocks_per_warp;
     const int64_t ib   = ib0 + lane/(QK_K/32);
     if (ib < nb) {
         ggml_cuda_qp_unpack(x + ib, lane % (QK_K/32), vals[lane]);
-        ds[lane] = x[ib].d[lane % (QK_K/32)];
+        const uint32_t dz = x[ib].dz[lane % (QK_K/32)];
+        dm[lane][0] = ggml_cuda_qp_scale(dz);
+        dm[lane][1] = ggml_cuda_qp_scale(dz)*ggml_cuda_qp_zero(x, dz);
     }
     __syncthreads();
 
@@ -339,15 +341,16 @@ static __global__ void dequantize_block_qp(const block_t * __restrict__ x, dst_t
             return;
         }
         const int8_t * v = (const int8_t *) vals + i2;
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+        const float d  = dm[i2/32][0];
+        const float m  = dm[i2/32][1];
+        const float x0 = d*v[0] + m;
+        const float x1 = d*v[1] + m;
         if constexpr (std::is_same_v<dst_t, half>) {
-            *(half2 *) (y + iy) = __hmul2(make_half2(v[0], v[1]), __half2half2(ds[i2/32]));
-            continue;
+            *(half2 *) (y + iy) = make_half2(x0, x1);
+        } else {
+            y[iy + 0] = ggml_cuda_cast<dst_t>(x0);
+            y[iy + 1] = ggml_cuda_cast<dst_t>(x1);
         }
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
-        const float d = ds[i2/32];
-        y[iy + 0] = ggml_cuda_cast<dst_t>(d*v[0]);
-        y[iy + 1] = ggml_cuda_cast<dst_t>(d*v[1]);
     }
 }
 
