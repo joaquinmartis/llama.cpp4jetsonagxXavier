@@ -1856,6 +1856,9 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
         for (const auto & layer : layers) {
             prec_policy.set_acc(layer.ffn_gate_inp, GGML_PREC_F32);
+            if (layer.ffn_gate_inp_bf16) {
+                prec_policy.set_acc(layer.ffn_gate_inp_bf16, GGML_PREC_F32);
+            }
         }
     }
 

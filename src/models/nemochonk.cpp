@@ -174,6 +174,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             }
             l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, draft ? flags | TENSOR_NOT_REQUIRED : 0);
             l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, flags);
+            l.ffn_gate_inp_bf16 = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "bf16",   i), {n_embd, n_expert}, flags | TENSOR_NOT_REQUIRED);
             l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, flags);
             l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, flags);
             l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), {d, n_embd}, flags);
@@ -474,7 +475,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+    // up to 3 columns MMVF reads BF16 with the result of F32, bit for bit; other kernels are faster with more
+    const bool router_bf16 = l.ffn_gate_inp_bf16 != nullptr && ggml_nelements(routed) <= 3*routed->ne[0];
+    auto * logits = build_lora_mm(router_bf16 ? l.ffn_gate_inp_bf16 : l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,

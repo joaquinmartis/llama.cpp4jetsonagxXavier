@@ -933,10 +933,14 @@ llama_model_loader::llama_model_loader(
 void llama_model_loader::convert_routers() {
     // LLAMA_ROUTER_BF16=1: the F32 routers of the experts whose values are all BF16 values (the model was made from BF16 weights) are
     // stored as BF16, without any loss. Use it with GGML_CUDA_BF16_AS_F32=256 in all processes to have also the same results bit for bit
+    // LLAMA_ROUTER_BF16=2: keep the F32 weights and add a BF16 copy (blk.N.ffn_gate_inp.bf16), which the graph uses with up to 3 tokens.
+    // Bigger batches do not read BF16 faster: they would convert the weights to F32 each time
     const char * env = getenv("LLAMA_ROUTER_BF16");
-    if (env == nullptr || atoi(env) == 0 || files.empty()) {
+    const int mode = env != nullptr ? atoi(env) : 0;
+    if (mode == 0 || files.empty()) {
         return;
     }
+    std::vector<std::pair<std::string, llama_tensor_weight>> copies;
     int n_converted = 0;
     int n_kept      = 0;
     std::vector<uint32_t> data;
@@ -954,6 +958,19 @@ void llama_model_loader::convert_routers() {
             n_kept++;
             continue;
         }
+        if (mode == 2) {
+            const std::string name = it.first.substr(0, it.first.size() - strlen("weight")) + "bf16";
+            if (contexts_router == nullptr) {
+                contexts_router.reset(ggml_init({ ggml_tensor_overhead()*weights_map.size(), nullptr, true }));
+            }
+            llama_tensor_weight weight = it.second;
+            weight.tensor = ggml_new_tensor_2d(contexts_router.get(), GGML_TYPE_BF16, t->ne[0], t->ne[1]);
+            ggml_set_name(weight.tensor, name.c_str());
+            n_bytes += ggml_nbytes(weight.tensor);
+            copies.emplace_back(name, weight);
+            n_converted++;
+            continue;
+        }
         n_bytes -= ggml_nbytes(t)/2;
         t->type  = GGML_TYPE_BF16;
         t->nb[0] = ggml_type_size(t->type);
@@ -962,7 +979,11 @@ void llama_model_loader::convert_routers() {
         t->nb[3] = t->nb[2];
         n_converted++;
     }
-    LLAMA_LOG_INFO("%s: %d routers as bf16 without loss, %d keep f32\n", __func__, n_converted, n_kept);
+    for (const auto & it : copies) {
+        weights_map.emplace(it.first, it.second);
+        n_tensors++;
+    }
+    LLAMA_LOG_INFO("%s: %d routers %s bf16 without loss, %d only f32\n", __func__, n_converted, mode == 2 ? "also as" : "as", n_kept);
 }
 
 void llama_model_loader::convert_tensors() {
