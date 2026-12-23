@@ -1219,50 +1219,6 @@ private:
 
     int n_empty_consecutive = 0;
 
-    // a rejected draft costs more than a token without a draft, so there are no drafts for a while when few of them are accepted
-    // LLAMA_SPEC_MIN_ACCEPT=0.6: lowest acceptance to go on with the drafts, measured over 64 draft tokens. 0 = never stop (default)
-    struct speculative_gate {
-        static constexpr int N_WINDOW    = 64;
-        static constexpr int N_PROBE     = 32; // window after a pause
-        static constexpr int N_PAUSE_MIN = 256;
-        static constexpr int N_PAUSE_MAX = 2048;
-
-        float min_accept = [] {
-            const char * env = getenv("LLAMA_SPEC_MIN_ACCEPT");
-            return env ? (float) atof(env) : 0.0f;
-        }();
-        int n_window   = N_WINDOW;
-        int n_draft    = 0;
-        int n_accepted = 0;
-        int n_pause    = 0; // tokens left without drafts
-        int n_next     = N_PAUSE_MIN;
-
-        bool is_paused() const {
-            return n_pause > 0;
-        }
-
-        void on_token() {
-            n_pause = std::max(n_pause - 1, 0);
-        }
-
-        // returns true if a pause starts
-        bool update(size_t n_draft_cur, size_t n_accepted_cur) {
-            n_draft    += n_draft_cur;
-            n_accepted += n_accepted_cur;
-            if (min_accept <= 0.0f || n_draft < n_window) {
-                return false;
-            }
-            const bool pause = n_accepted < min_accept*n_draft;
-            n_window = pause ? N_PROBE : N_WINDOW;
-            n_pause  = pause ? n_next : 0;
-            n_next   = pause ? std::min(2*n_next, N_PAUSE_MAX) : N_PAUSE_MIN;
-            n_draft    = 0;
-            n_accepted = 0;
-            return pause;
-        }
-    };
-    speculative_gate spec_gate;
-
     // checkpoints whose state is in a snapshot of ctx_tgt, see materialize_snapshots()
     std::array<std::weak_ptr<common_prompt_checkpoint>, LLAMA_STATE_SNAPSHOT_N_BUF> snapshot_owner;
 
@@ -4612,7 +4568,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = spec_gate.is_paused() ? 0 : slot.get_n_draft_max();
+                const int n_draft_max = slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -5775,7 +5731,6 @@ private:
         const int64_t t_now = ggml_time_us();
 
         slot.stats.n_gen += 1;
-        spec_gate.on_token();
 
         if (slot.stats.n_gen == 1) {
             slot.stats.update_prompt_last();
@@ -5994,9 +5949,6 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
-            if (spec_gate.update(n_draft, n_accepted)) {
-                SLT_INF(slot, "draft acceptance is below %.2f, no drafts for the next %d tokens\n", spec_gate.min_accept, spec_gate.n_pause);
-            }
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {

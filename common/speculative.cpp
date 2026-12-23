@@ -2045,7 +2045,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_pos          pos;
         std::vector<float> h; // target h row of the previous position
     };
-    static constexpr size_t DEFER_MAX = 128;
+    static constexpr size_t DEFER_MAX    = 128;
+    static constexpr int    DEFER_VERIFY = 8; // longest verify batch, a draft of ngram-copy is longer than the ones of this implementation
     std::vector<deferred_token> deferred;
     bool defer        = false;
     bool verify_host  = false; // the verify rows of the last process() call are in verify_h
@@ -2171,6 +2172,60 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // a rejected draft costs more than a token without a draft, so there are no drafts for a while when few of them are accepted. The other
+    // implementations go on. LLAMA_SPEC_MIN_ACCEPT=0.5: lowest acceptance to go on, measured over 64 draft tokens. 0 = never stop (default)
+    struct draft_gate {
+        static constexpr int N_WINDOW    = 64;
+        static constexpr int N_PROBE     = 32; // window after a pause
+        static constexpr int N_PAUSE_MIN = 256;
+        static constexpr int N_PAUSE_MAX = 2048;
+
+        float min_accept = [] {
+            const char * env = getenv("LLAMA_SPEC_MIN_ACCEPT");
+            return env ? (float) atof(env) : 0.0f;
+        }();
+        int n_window   = N_WINDOW;
+        int n_draft    = 0;
+        int n_accepted = 0;
+        int n_pause    = 0; // tokens left without drafts
+        int n_next     = N_PAUSE_MIN;
+
+        // returns true if a pause starts
+        bool update(int n_draft_cur, int n_accepted_cur) {
+            n_draft    += n_draft_cur;
+            n_accepted += n_accepted_cur;
+            if (min_accept <= 0.0f || n_draft < n_window) {
+                return false;
+            }
+            const bool pause = n_accepted < min_accept*n_draft;
+            n_window = pause ? N_PROBE : N_WINDOW;
+            n_pause  = pause ? n_next : 0;
+            n_next   = pause ? std::min(2*n_next, N_PAUSE_MAX) : N_PAUSE_MIN;
+            n_draft    = 0;
+            n_accepted = 0;
+            return pause;
+        }
+    };
+    draft_gate gate;
+    std::vector<llama_pos> gate_pos;   // [n_seq] pos0 of the last draft() call of the request, -1 if none
+    std::vector<int32_t>   gate_draft; // [n_seq] length of the last draft, 0 if it was counted
+
+    // true if there are no drafts now
+    bool gate_paused(const common_speculative_draft_params_vec & dparams) {
+        if (gate.min_accept <= 0.0f) {
+            return false;
+        }
+        int n_new = 0;
+        for (size_t i = 0; i < dparams.size() && i < gate_pos.size(); ++i) {
+            if (dparams[i].drafting) {
+                n_new += gate_pos[i] >= 0 && dparams[i].pos0 > gate_pos[i] ? dparams[i].pos0 - gate_pos[i] : 1;
+                gate_pos[i] = dparams[i].pos0;
+            }
+        }
+        gate.n_pause = std::max(gate.n_pause - n_new, 0);
+        return gate.n_pause > 0;
+    }
+
     // with one draft token the memory keeps id_last of draft(), that the target always takes, so an accepted draft leaves
     // one token to evaluate. a rejected one leaves none: id_last is evaluated again to keep the graph of two tokens
     deferred_token last = { LLAMA_TOKEN_NULL, -1, {} };
@@ -2226,7 +2281,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool can_defer(const common_batch & batch_in) const {
-        if (!defer || batch_in.size() > n_max + 1) {
+        if (!defer || batch_in.size() > std::max(n_max + 1, DEFER_VERIFY)) {
             return false;
         }
         return std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(), [](const common_batch::token & t) {
@@ -2243,6 +2298,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
         n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        gate_pos.assign(n_seq, -1);
+        gate_draft.assign(n_seq, 0);
         GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
@@ -2360,6 +2417,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
         last.id = LLAMA_TOKEN_NULL;
+        gate_pos[seq_id]   = -1;
+        gate_draft[seq_id] = 0;
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2579,6 +2638,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        std::fill(gate_draft.begin(), gate_draft.end(), 0);
+        if (gate_paused(dparams)) {
+            return;
+        }
+
         if (!late.empty()) {
             prompt_trim(dparams[0].pos0);
             const bool part = prompt_step > 0 && late.size() > (size_t) prompt_step;
@@ -2762,12 +2826,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            gate_draft[seq_id] = dp.result->size();
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (!is_other && gate_draft[seq_id] > 0) {
+            if (gate.update(gate_draft[seq_id], std::min<int32_t>(n_accepted, gate_draft[seq_id]))) {
+                SPC_INF("the acceptance of draft-mtp is below %.2f, without its drafts for the next %d tokens\n", gate.min_accept, gate.n_pause);
+            }
+            gate_draft[seq_id] = 0;
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -3138,9 +3210,9 @@ struct common_speculative_impl_ngram_copy : public common_speculative_impl {
         }
     }
 
-    // measured with a hybrid MoE model on an integrated GPU: every token more in the batch costs a quarter of a batch of one token
+    // measured with a hybrid MoE model on an integrated GPU: every token more in the batch costs 0.24 to 0.31 of a batch of one token
     static float batch_time(int32_t n_tokens) {
-        return 1.0f + 0.25f*(n_tokens - 1);
+        return 1.0f + 0.3f*(n_tokens - 1);
     }
 
     void add_budget(seq_info & sinfo, int32_t n_tokens, float time) const {
@@ -3198,16 +3270,16 @@ struct common_speculative_impl_ngram_copy : public common_speculative_impl {
             n_match++;
         }
 
+        // only the lengths of the steps: each other batch size needs its own graph
         int32_t n_draft = 0;
         for (const auto & step : params.steps) {
-            if (n_match >= step.first) {
+            if (n_match >= step.first && (dp.n_max <= 0 || step.second <= dp.n_max) && (size_t) step.second <= n - end) {
                 n_draft = step.second;
             }
         }
-        if (dp.n_max > 0) {
-            n_draft = std::min(n_draft, dp.n_max);
+        if (n_draft == 0) {
+            return;
         }
-        n_draft = std::min<int32_t>(n_draft, n - end);
 
         dp.result->assign(tokens.begin() + end, tokens.begin() + end + n_draft);
         sinfo.n_draft = n_draft;

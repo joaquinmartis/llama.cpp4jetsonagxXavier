@@ -403,6 +403,9 @@ struct common_params_speculative_ngram_copy {
 
     float max_loss = 0.01f; // time that rejected drafts can cost, relative to the generation without drafts. < 0 = no limit
 
+    // keep the recurrent state inputs of a whole draft, so that a partly rejected one needs no snapshot and its tokens are not evaluated again
+    bool rollback = false;
+
     int32_t n_max() const {
         int32_t res = 0;
         for (const auto & step : steps) {
@@ -452,7 +455,11 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t res = needs_rs_seq ? draft.n_max : 0u;
+        if (ngram_copy.rollback && std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) != types.end()) {
+            res = std::max<uint32_t>(res, ngram_copy.n_max());
+        }
+        return res;
     }
 };
 
