@@ -222,6 +222,19 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+// [TAG_CUDA_MEM_LOG] with GGML_CUDA_MEM_LOG=1, prints the memory that the captured graphs and the pools take
+static bool ggml_cuda_mem_log_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_MEM_LOG");
+    return enabled;
+}
+
+static double ggml_cuda_mem_free_mib() {
+    size_t free  = 0;
+    size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    return free/1024.0/1024.0;
+}
+
 static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
@@ -727,6 +740,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        if (ggml_cuda_mem_log_enabled()) {
+            GGML_LOG_INFO("%s: device %d, pool %.1f MiB (+%.1f), free %.0f MiB\n", "cuda_mem_log", device,
+                    pool_size/1024.0/1024.0, look_ahead_size/1024.0/1024.0, ggml_cuda_mem_free_mib());
+        }
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -880,6 +897,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+            if (ggml_cuda_mem_log_enabled()) {
+                GGML_LOG_INFO("%s: device %d, pool %.1f MiB (+%.1f), free %.0f MiB\n", "cuda_mem_log", device,
+                        pool_size/1024.0/1024.0, reserve_size/1024.0/1024.0, ggml_cuda_mem_free_mib());
+            }
 
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
@@ -990,6 +1011,29 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     }
     it->second->last_used_time = time_now;
     return it->second.get();
+}
+
+// The memory of a captured graph, on the device and on the host, depends on its number of kernels. A new ggml graph can have a new
+// key (always in the RPC server), so the graphs of the previous batches are kept until the eviction above, although most of them are
+// never used again. GGML_CUDA_GRAPH_MAX limits how many are kept, counting the one that is captured, 0 is no limit.
+// Each context that generates needs one. An erased graph that still runs is freed when it completes.
+void ggml_backend_cuda_context::cuda_graphs_make_room(const void * first_node_ptr) {
+    static const int max_graphs = std::max(0, ggml_cuda_env_int("GGML_CUDA_GRAPH_MAX", 0));
+    while (max_graphs > 0) {
+        auto oldest = cuda_graphs.end();
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
+            if (it->first == first_node_ptr) {
+                continue;
+            }
+            if (oldest == cuda_graphs.end() || it->second->last_used_time < oldest->second->last_used_time) {
+                oldest = it;
+            }
+        }
+        if ((int) cuda_graphs.size() <= max_graphs || oldest == cuda_graphs.end()) {
+            return;
+        }
+        cuda_graphs.erase(oldest);
+    }
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
@@ -3284,6 +3328,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
+            if (ggml_cuda_mem_log_enabled()) {
+                size_t n_captured  = 0;
+                size_t n_instances = 0;
+                for (const auto & it : cuda_ctx->cuda_graphs) {
+                    n_captured  += !it.second->instances.empty();
+                    n_instances += it.second->instances.size();
+                }
+                GGML_LOG_INFO("%s: device %d, captured graph %" PRIu64 " of %d nodes, %zu graphs with %zu parts, free %.0f MiB\n", "cuda_mem_log",
+                        cuda_ctx->device, cgraph->uid, cgraph->n_nodes, n_captured, n_instances, ggml_cuda_mem_free_mib());
+            }
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
@@ -3393,6 +3447,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+#ifdef USE_CUDA_GRAPH
+        cuda_ctx->cuda_graphs_make_room(graph_key);
+#endif // USE_CUDA_GRAPH
+
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -4085,6 +4143,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
                 if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                    return false;
+                }
+                // several types have no other kernels for large batches
+                if (ggml_is_quantized(a->type) && !ggml_cuda_mmq_type_compiled(a->type)) {
                     return false;
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;

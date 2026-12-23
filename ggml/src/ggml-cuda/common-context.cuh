@@ -232,6 +232,9 @@ struct ggml_backend_cuda_context {
     // defined in ggml-cuda.cu, which includes graph.cuh
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
 
+    // before a capture: erase the least recently used graphs over GGML_CUDA_GRAPH_MAX
+    void cuda_graphs_make_room(const void * first_node_ptr);
+
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
     bool any_cuda_graph_enabled() const;
