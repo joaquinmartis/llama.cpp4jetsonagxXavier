@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
+#include <vector>
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -444,6 +447,137 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+// GGML_CUDA_XAVIER_Q8_0_ROUTES: how to multiply dense Q8_0 weights with more than 8 columns on sm_72, for each shape (rows x K) and
+// number of columns. For example 9216x3072:96m,0F;1536x3072:128m,192f256,0f is
+//   9216x3072: up to 96 columns MMQ, more columns (0 = no limit) cuBLAS with F32 results
+//   1536x3072: up to 128 columns MMQ, up to 192 columns cuBLAS with F16 results and zero columns added up to 256, then without them
+// Other shapes use the default. A minus sign at the start uses it on all NVIDIA GPUs, for tests.
+// The best route depends on the shape without an obvious rule, so a program measures the table.
+struct ggml_cuda_q8_0_route {
+    int64_t max_cols;
+    char    type; // m, f or F
+    int64_t pad;
+};
+
+struct ggml_cuda_q8_0_routes {
+    std::string value;
+    bool any = false;
+    std::map<std::pair<int64_t, int64_t>, std::vector<ggml_cuda_q8_0_route>> shapes;
+
+    bool parse(const char * s) {
+        any = *s == '-';
+        s  += any;
+        while (*s != '\0') {
+            long long m = 0, k = 0;
+            int n = 0;
+            if (sscanf(s, "%lldx%lld:%n", &m, &k, &n) != 2 || n == 0) {
+                return false;
+            }
+            s += n;
+            auto & routes = shapes[{ m, k }];
+            while (true) {
+                long long max = 0;
+                char type = 0;
+                n = 0;
+                if (sscanf(s, "%lld%c%n", &max, &type, &n) != 2 || max < 0 || (type != 'm' && type != 'f' && type != 'F')) {
+                    return false;
+                }
+                s += n;
+                char * end = nullptr;
+                const long long pad = *s >= '0' && *s <= '9' ? strtoll(s, &end, 10) : 0;
+                s = end != nullptr ? end : s;
+                if (pad > 65536 || (pad != 0 && type == 'm')) {
+                    return false;
+                }
+                routes.push_back({ max == 0 ? INT64_MAX : max, type, pad });
+                if (*s != ',') {
+                    break;
+                }
+                s++;
+            }
+            if (*s != ';' && *s != '\0') {
+                return false;
+            }
+            s += *s == ';';
+        }
+        return true;
+    }
+};
+
+static const ggml_cuda_q8_0_route * ggml_cuda_get_q8_0_route(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    // read for each operation, so that test programs can compare values
+    const char * env = getenv("GGML_CUDA_XAVIER_Q8_0_ROUTES");
+    if (env == nullptr || *env == '\0' || strcmp(env, "0") == 0 || src0->type != GGML_TYPE_Q8_0 || src1->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
+        return nullptr;
+    }
+    static thread_local ggml_cuda_q8_0_routes routes;
+    if (routes.value != env) {
+        routes = {};
+        routes.value = env;
+        if (!routes.parse(env)) {
+            GGML_LOG_WARN("%s: bad value of GGML_CUDA_XAVIER_Q8_0_ROUTES, it is not used\n", __func__);
+            routes.shapes.clear();
+        }
+    }
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || (!routes.any && (cc <= GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_TURING))) {
+        return nullptr;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_get_src_scale(dst, 0) != nullptr ||
+            ggml_prec_get_acc(dst) == GGML_PREC_F32 || ggml_prec_get_acc(dst) == GGML_PREC_BF16 ||
+            ggml_nrows(src0) != src0->ne[1] || ggml_nrows(src1) != src1->ne[1] ||
+            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return nullptr;
+    }
+    const auto it = routes.shapes.find({ src0->ne[1], src0->ne[0] });
+    if (it == routes.shapes.end()) {
+        return nullptr;
+    }
+    for (const auto & route : it->second) {
+        if (src1->ne[1] <= route.max_cols) {
+            return &route;
+        }
+    }
+    return nullptr;
+}
+
+static void ggml_cuda_mul_mat_q8_0_route(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_cuda_q8_0_route & route) {
+    if (route.type == 'm') {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, nullptr);
+        return;
+    }
+    const auto gemm = [&](const ggml_tensor * y, ggml_tensor * d) {
+        if (route.type == 'F') {
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, y, d);
+        } else {
+            ggml_cuda_mul_mat_via_type(ctx, d, GGML_TYPE_F16, [&](ggml_tensor * d_f16) {
+                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, y, d_f16);
+            });
+        }
+    };
+    const int64_t ncols = src1->ne[1];
+    if (route.pad <= ncols) {
+        gemm(src1, dst);
+        return;
+    }
+
+    ggml_tensor y = *src1;
+    ggml_tensor d = *dst;
+    for (ggml_tensor * t : { &y, &d }) {
+        t->ne[1] = route.pad;
+        t->nb[2] = t->nb[1]*route.pad;
+        t->nb[3] = t->nb[2];
+    }
+    ggml_cuda_pool_alloc<char> y_alloc(ctx.pool(), y.nb[2]);
+    ggml_cuda_pool_alloc<char> d_alloc(ctx.pool(), d.nb[2]);
+    y.data = y_alloc.get();
+    d.data = d_alloc.get();
+    CUDA_CHECK(cudaMemcpyAsync(y.data, src1->data, ggml_nbytes(src1), cudaMemcpyDeviceToDevice, ctx.stream()));
+    CUDA_CHECK(cudaMemsetAsync((char *) y.data + ncols*y.nb[1], 0, (route.pad - ncols)*y.nb[1], ctx.stream()));
+    gemm(&y, &d);
+    CUDA_CHECK(cudaMemcpyAsync(dst->data, d.data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -481,6 +615,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    if (const ggml_cuda_q8_0_route * route = ggml_cuda_get_q8_0_route(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_q8_0_route(ctx, src0, src1, dst, *route);
+        return false;
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);

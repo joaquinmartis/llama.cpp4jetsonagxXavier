@@ -1727,6 +1727,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_TAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-buffers"}, "N",
+        string_format("number of context checkpoints that can stay in device memory with --checkpoint-tail 0 (default: %d)\n"
+            "with at least --ctx-checkpoints buffers for every slot, the checkpoints are not copied to host memory", params.checkpoint_buffers),
+        [](common_params & params, int value) {
+            if (value < 2 || value > 8) {
+                throw std::invalid_argument("checkpoint-buffers must be between 2 and 8");
+            }
+            params.checkpoint_buffers = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_BUFFERS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--pre-read"}, "N",
+        string_format("after a chat response, read the start of the next turn (the response as the chat template renders it later) while the server is idle, "
+            "in batches of N tokens (default: %d, 0 = off)\n"
+            "it helps models that cannot rewind their state when the client does not send the reasoning back. "
+            "A new request waits for one batch at most. Set \"pre_read\": false in a request to skip it", params.pre_read),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("pre-read must not be negative");
+            }
+            params.pre_read = value;
+        }
+    ).set_env("LLAMA_ARG_PRE_READ").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--pre-read-dropped"},
+        "with --pre-read, assume from the first turn that the client does not send the reasoning back. "
+        "By default the server waits until a request shows it. If the assumption is wrong, the next turn reads the reasoning again",
+        [](common_params & params) {
+            params.pre_read_dropped = true;
+        }
+    ).set_env("LLAMA_ARG_PRE_READ_DROPPED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -4494,6 +4526,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size N must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_mod.n_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
+        {"--spec-ngram-copy-steps"}, "MATCH:DRAFT,...",
+        "ngram-copy: length of the draft for the number of tokens that match, by increasing match. up to 7 tokens per draft (default: 8:3,16:7)\n"
+        "drafts of more than 3 tokens need MoE kernels that share the experts of a small batch, use 8:3 without them",
+        [](common_params & params, const std::string & value) {
+            std::vector<std::pair<int32_t, int32_t>> steps;
+            for (const auto & str : string_split<std::string>(value, ',')) {
+                int n_match = 0;
+                int n_draft = 0;
+                char extra;
+                if (sscanf(str.c_str(), "%d:%d%c", &n_match, &n_draft, &extra) != 2 || n_match < 2 || n_match > 64 || n_draft < 1 || n_draft > 7 ||
+                        (!steps.empty() && n_match <= steps.back().first)) {
+                    throw std::invalid_argument("ngram-copy steps must be MATCH:DRAFT with 2 to 64 and 1 to 7 tokens, by increasing match");
+                }
+                steps.emplace_back(n_match, n_draft);
+            }
+            params.speculative.ngram_copy.steps = std::move(steps);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-copy-max-loss"}, "P",
+        string_format("ngram-copy: time that rejected drafts can cost, relative to the generation without drafts (default: %.2f, < 0 = no limit)", (double) params.speculative.ngram_copy.max_loss),
+        [](common_params & params, const std::string & value) {
+            params.speculative.ngram_copy.max_loss = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 

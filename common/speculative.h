@@ -98,6 +98,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 // number of tokens from pos0 on that the memory of the draft context must keep after common_speculative_draft
 int32_t common_speculative_n_keep(const common_speculative * spec);
 
+// the target rejected a part of the last draft and its memory goes back to the state before the draft: the accepted tokens are evaluated again
+void common_speculative_rollback(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

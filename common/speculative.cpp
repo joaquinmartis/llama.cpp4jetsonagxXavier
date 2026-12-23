@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <unordered_map>
 #include <random>
 #include <cinttypes>
 
@@ -85,6 +86,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+    {"ngram-copy",     COMMON_SPECULATIVE_TYPE_NGRAM_COPY},
     {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
 };
 
@@ -217,6 +219,9 @@ struct common_speculative_impl {
 
     // see common_speculative_n_keep
     virtual int32_t n_keep() const { return 0; }
+
+    // see common_speculative_rollback, called for every implementation. is_other: the draft was of another one
+    virtual void rollback(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -2050,6 +2055,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return defer && n_max == 1 ? 1 : 0;
     }
 
+    // a draft of another implementation can be longer than what the memory of the target can remove
+    std::vector<std::vector<float>> pending_h_prev; // before the last process() call
+
+    void rollback(llama_seq_id seq_id, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        if (seq_id < 0 || (size_t) seq_id >= pending_h_prev.size()) {
+            return;
+        }
+        pending_h[seq_id] = pending_h_prev[seq_id];
+        last.id = LLAMA_TOKEN_NULL;
+    }
+
     // drop the tokens from pos_end on, and all of them if they do not continue the MTP memory
     void deferred_trim(llama_pos pos_end) {
         while (!deferred.empty() && deferred.back().pos >= pos_end) {
@@ -2238,6 +2254,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
+
+        pending_h_prev = pending_h;
 
         verify_host = can_defer(batch_in);
         if (!deferred.empty()) {
@@ -2915,6 +2933,149 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     }
 };
 
+// follows the last occurrence of the longest repetition in the tokens of the sequence. the longer the match, the longer the draft
+struct common_speculative_impl_ngram_copy : public common_speculative_impl {
+    common_params_speculative_ngram_copy params;
+
+    static constexpr int32_t MAX_MATCH  = 64;
+    static constexpr float   MAX_BUDGET = 4.0f;
+
+    int32_t n_key;       // shortest match
+    float   token_time;  // time per token without these drafts, relative to a batch of one token
+
+    struct seq_info {
+        std::unordered_map<uint64_t, size_t> last; // hash of n_key tokens -> index after them, of the last occurrence
+        size_t n_indexed = 0;
+
+        int32_t n_draft = 0;    // length of the last draft
+        float   budget  = 0.1f; // time that the next rejected drafts can cost, kept between requests
+
+        bool counted = false; // the last draft was already counted by rollback()
+    };
+    std::vector<seq_info> sinfos;
+
+    common_speculative_impl_ngram_copy(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_COPY, n_seq, params.ngram_copy.n_max())
+        , params(params.ngram_copy)
+        , n_key(params.ngram_copy.steps.front().first)
+        , token_time(params.draft.ctx_dft != nullptr ? 0.85f : 1.0f)
+    {
+        sinfos.resize(n_seq);
+        SPC_TRC("adding speculative implementation 'ngram-copy', n_max=%d, max_loss=%.3f\n", n_max, this->params.max_loss);
+        for (const auto & step : this->params.steps) {
+            SPC_TRC("- %d tokens match: draft of %d\n", step.first, step.second);
+        }
+    }
+
+    // measured with a hybrid MoE model on an integrated GPU: every token more in the batch costs a quarter of a batch of one token
+    static float batch_time(int32_t n_tokens) {
+        return 1.0f + 0.25f*(n_tokens - 1);
+    }
+
+    void add_budget(seq_info & sinfo, int32_t n_tokens, float time) const {
+        sinfo.budget = std::min(MAX_BUDGET, sinfo.budget + n_tokens*token_time*(1.0f + std::max(params.max_loss, 0.0f)) - time);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        auto & sinfo = sinfos[seq_id];
+        sinfo.last.clear();
+        sinfo.n_indexed = 0;
+        sinfo.n_draft   = 0;
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    static uint64_t hash(const llama_token * tokens, int32_t n) {
+        uint64_t res = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            res = (res ^ (uint32_t) tokens[i])*0x9E3779B97F4A7C15ull;
+            res ^= res >> 29;
+        }
+        return res;
+    }
+
+    void draft_one(common_speculative_draft_params & dp, seq_info & sinfo) const {
+        llama_tokens tokens = *dp.prompt;
+        tokens.push_back(dp.id_last);
+
+        const size_t n = tokens.size();
+        if (n < sinfo.n_indexed) {
+            sinfo.last.clear();
+            sinfo.n_indexed = 0;
+        }
+
+        // all the keys that end before the last token
+        for (size_t end = std::max<size_t>(sinfo.n_indexed, n_key); end < n; ++end) {
+            sinfo.last[hash(tokens.data() + end - n_key, n_key)] = end;
+        }
+        sinfo.n_indexed = n;
+
+        if (n <= (size_t) n_key || (params.max_loss >= 0.0f && sinfo.budget <= 0.0f)) {
+            return;
+        }
+
+        const auto it = sinfo.last.find(hash(tokens.data() + n - n_key, n_key));
+        if (it == sinfo.last.end()) {
+            return;
+        }
+
+        const size_t end = it->second;
+        int32_t n_match = 0;
+        while (n_match < MAX_MATCH && (size_t) n_match < end && tokens[end - n_match - 1] == tokens[n - n_match - 1]) {
+            n_match++;
+        }
+
+        int32_t n_draft = 0;
+        for (const auto & step : params.steps) {
+            if (n_match >= step.first) {
+                n_draft = step.second;
+            }
+        }
+        if (dp.n_max > 0) {
+            n_draft = std::min(n_draft, dp.n_max);
+        }
+        n_draft = std::min<int32_t>(n_draft, n - end);
+
+        dp.result->assign(tokens.begin() + end, tokens.begin() + end + n_draft);
+        sinfo.n_draft = n_draft;
+        sinfo.counted = false;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & sinfo = sinfos[seq_id];
+            sinfo.n_draft = 0;
+            if (dparams[seq_id].drafting) {
+                draft_one(dparams[seq_id], sinfo);
+                if (sinfo.n_draft == 0) {
+                    // about one token without these drafts
+                    add_budget(sinfo, 1, token_time);
+                }
+            }
+        }
+    }
+
+    void rollback(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        auto & sinfo = sinfos[seq_id];
+        if (is_other || sinfo.n_draft == 0) {
+            return;
+        }
+        // the accepted tokens and the one of the target are evaluated again, that gives one more
+        add_budget(sinfo, n_accepted + 2, batch_time(sinfo.n_draft + 1) + batch_time(n_accepted + 2));
+        sinfo.counted = true;
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        auto & sinfo = sinfos[seq_id];
+        if (is_other || sinfo.n_draft == 0 || sinfo.counted) {
+            return;
+        }
+        add_budget(sinfo, n_accepted + 1, batch_time(sinfo.n_draft + 1));
+    }
+};
+
 struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_params_speculative_ngram_cache params;
 
@@ -3132,6 +3293,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:     return "ngram-copy";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
         default:                                     return "unknown";
     }
@@ -3232,6 +3394,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                 n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:
+                n_max = std::max(n_max, spec->ngram_copy.n_max());
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
@@ -3525,10 +3690,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3636,6 +3802,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                         std::make_unique<common_speculative_impl_ngram_mod>(config.params, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY: {
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_copy>(config.params, n_seq));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
@@ -3658,6 +3828,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 return false;
             default:
@@ -3874,9 +4045,25 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
+void common_speculative_rollback(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->rollback(seq_id, n_accepted, impl.get() != spec->impl_last[seq_id]);
+    }
+}
+
 // TODO: support the case of more than one speculative implementations having a state
 int32_t common_speculative_n_keep(const common_speculative * spec) {
-    return spec != nullptr && spec->impls.size() == 1 ? spec->impls[0]->n_keep() : 0;
+    int32_t res = 0;
+    if (spec != nullptr) {
+        for (const auto & impl : spec->impls) {
+            res = std::max(res, impl->n_keep());
+        }
+    }
+    return res;
 }
 
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {

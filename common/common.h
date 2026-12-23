@@ -191,6 +191,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+    COMMON_SPECULATIVE_TYPE_NGRAM_COPY,     // self-speculative decoding that follows the longest repetition, with a bounded loss
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
@@ -395,6 +396,22 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+struct common_params_speculative_ngram_copy {
+    // {tokens that must match, tokens to draft}, by increasing match
+    // a batch of more than 8 tokens can need other kernels and much more memory for the outputs, so the drafts have up to 7 tokens
+    std::vector<std::pair<int32_t, int32_t>> steps = { { 8, 3 }, { 16, 7 } };
+
+    float max_loss = 0.01f; // time that rejected drafts can cost, relative to the generation without drafts. < 0 = no limit
+
+    int32_t n_max() const {
+        int32_t res = 0;
+        for (const auto & step : steps) {
+            res = std::max(res, step.second);
+        }
+        return res;
+    }
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
@@ -414,6 +431,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
 
+    common_params_speculative_ngram_copy  ngram_copy;
     common_params_speculative_ngram_cache ngram_cache;
 
     bool has_dft() const {
@@ -683,7 +701,10 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t checkpoint_buffers  = 2;     // context checkpoints that can stay on the devices (checkpoint_tail = 0)
     int32_t checkpoint_tail     = 4;     // prompt tokens evaluated after the last context checkpoint (4 = split like upstream)
+    int32_t pre_read            = 0;     // tokens per batch to read the start of the next chat turn while the server is idle, 0 = off
+    bool    pre_read_dropped    = false; // assume that clients do not send the reasoning back until one does
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled

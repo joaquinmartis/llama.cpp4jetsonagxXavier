@@ -1262,6 +1262,8 @@ private:
     // checkpoints whose state is in a snapshot of ctx_tgt, see materialize_snapshots()
     std::array<std::weak_ptr<common_prompt_checkpoint>, LLAMA_STATE_SNAPSHOT_N_BUF> snapshot_owner;
 
+    bool reserve_released = false;
+
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
 
@@ -1904,7 +1906,7 @@ private:
             update_slots();
         });
         queue_tasks.on_idle([this]() {
-            on_idle();
+            return on_idle();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3055,7 +3057,7 @@ private:
     // i_buf: keep the state in this snapshot on the devices until materialize_snapshots(), -1 to copy it to host memory now
     // logits: (optional) of the last token of the prompt
     // is_mid: the checkpoint is not at the start or the end of a turn
-    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr, bool is_mid = false) {
+    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int i_buf = -1, const float * logits = nullptr, bool is_mid = false) {
         const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3132,6 +3134,10 @@ private:
             cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
         }
         if (i_buf >= 0 && can_snapshot()) {
+            if (snapshots_stay()) {
+                // the buffer of a checkpoint that was erased above
+                i_buf = snapshot_next_buf();
+            }
             materialize_snapshot(i_buf);
             cur.snapshot_id = llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             if (cur.snapshot_id != 0) {
@@ -3160,7 +3166,17 @@ private:
             return true;
         }
         const auto & types = params_base.speculative.types;
-        return std::all_of(types.begin(), types.end(), [](auto t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
+        return std::all_of(types.begin(), types.end(), [](auto t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || is_ngram(t); });
+    }
+
+    static bool is_ngram(common_speculative_type type) {
+        return type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+    }
+
+    // snapshot for the state before the draft of a slot, after the ones of the context checkpoints. -1 if there is none
+    int snapshot_buf_draft(const int id_slot) const {
+        const int i_buf = params_base.checkpoint_buffers + id_slot;
+        return can_snapshot() && i_buf < LLAMA_STATE_SNAPSHOT_N_BUF ? i_buf : -1;
     }
 
     // the state of the checkpoint is only on the devices
@@ -3169,11 +3185,16 @@ private:
         return ckpt && ckpt->data_tgt.empty();
     }
 
+    // every checkpoint has a buffer on the devices, so none has to be copied to host memory to make room for another
+    bool snapshots_stay() const {
+        return (size_t) params_base.checkpoint_buffers >= (size_t) std::max(params_base.n_ctx_checkpoints, 0)*slots.size();
+    }
+
     // buffers for the next snapshot: first the ones without a checkpoint, then the ones that were copied, then the oldest one
     int snapshot_next_buf() const {
         int res = 0;
         std::pair<int, uint64_t> best = { INT_MAX, 0 };
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
             const auto ckpt = snapshot_owner[i].lock();
             const std::pair<int, uint64_t> cur = { !ckpt ? 0 : !ckpt->data_tgt.empty() ? 1 : 2, ckpt ? ckpt->snapshot_id : 0 };
             if (cur < best) {
@@ -3187,7 +3208,7 @@ private:
     // the next snapshot would have to wait for the copy of an older one: copy a small part of it with every generated token
     void prefetch_snapshot() {
         const int i_buf = snapshot_next_buf();
-        if (!snapshot_is_pending(i_buf)) {
+        if (snapshots_stay() || !snapshot_is_pending(i_buf)) {
             return;
         }
         static constexpr size_t max_size = 1024*1024;
@@ -3206,8 +3227,17 @@ private:
         // a state to get the sizes from
         llama_token token = std::max(llama_vocab_bos(vocab), 0);
         if (llama_decode(ctx_tgt, llama_batch_get_one(&token, 1)) == 0) {
-            for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
                 llama_state_seq_snapshot(ctx_tgt, i, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+            const auto & types = params_base.speculative.types;
+            if (std::any_of(types.begin(), types.end(), is_ngram)) {
+                for (int i = 0; i < params_base.n_parallel; ++i) {
+                    const int i_buf = snapshot_buf_draft(i);
+                    if (i_buf >= 0) {
+                        llama_state_seq_snapshot(ctx_tgt, i_buf, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    }
+                }
             }
         }
         llama_synchronize(ctx_tgt);
@@ -3219,7 +3249,7 @@ private:
     // the copy of a snapshot to host memory waits for the devices, and they still work on the previous batches. So a prompt has at most one
     // of these that was not copied: the next one replaces it. The other buffers are for the end of the prompt.
     int snapshot_buf_mid(server_slot & slot) {
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
             if (!snapshot_is_pending(i)) {
                 continue;
             }
@@ -3232,7 +3262,7 @@ private:
             }
         }
         const int i_buf = snapshot_next_buf();
-        return snapshot_is_pending(i_buf) ? -1 : i_buf;
+        return snapshot_is_pending(i_buf) && !snapshots_stay() ? -1 : i_buf;
     }
 
     // copies the snapshot of the devices to its checkpoint in host memory, if it still exists
@@ -3252,7 +3282,7 @@ private:
     }
 
     void materialize_snapshots() {
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
             materialize_snapshot(i);
         }
     }
@@ -3271,22 +3301,55 @@ private:
         return cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     }
 
-    // called when there was no task for about a second: do the copies that nobody has to wait for
-    void on_idle() {
-        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || sleeping) {
+    // LLAMA_RESERVE_RELEASE=1: free what is left of GGML_CUDA_RESERVE_MIB once a request was processed, the backends made their allocations by then
+    void release_reserve() {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_RESERVE_RELEASE");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        if (!enabled || reserve_released || sleeping || std::all_of(slots.begin(), slots.end(), [](const auto & slot) { return slot.prompt.n_tokens() == 0; })) {
             return;
+        }
+        reserve_released = true;
+
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)()) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_cuda_release_reserve");
+            if (fn) {
+                fn();
+            }
+        }
+    }
+
+    // called when there was no task for about a second: do the copies that nobody has to wait for
+    // returns true if there is more to do. a new task waits until the function returns, so every call is short
+    bool on_idle() {
+        release_reserve();
+
+        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || sleeping) {
+            return false;
         }
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
-                return;
+                return false;
             }
         }
 
-        materialize_snapshots();
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
+            if (snapshots_stay() || !snapshot_is_pending(i)) {
+                continue;
+            }
+            static constexpr size_t max_size = 4*1024*1024;
+            const bool done = llama_state_seq_snapshot_prefetch(ctx_tgt, snapshot_owner[i].lock()->snapshot_id, max_size);
+            llama_synchronize(ctx_tgt);
+            if (done) {
+                materialize_snapshot(i);
+            }
+            return true;
+        }
 
         // checkpoint at the end of the answer, it is used if the next message is edited later
         if (!can_snapshot() || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
-            return;
+            return false;
         }
         for (auto & slot : slots) {
             if (slot.prompt.checkpoints.empty() || slot.prompt.tokens.has_mtmd || slot.prompt.checkpoints.back()->n_tokens >= slot.prompt.n_tokens()) {
@@ -3299,8 +3362,12 @@ private:
                 continue;
             }
 
-            create_checkpoint(slot, slot.prompt.checkpoints.back()->id_task, 0, pos_min, pos_max);
+            // the next calls copy it to host memory
+            create_checkpoint(slot, slot.prompt.checkpoints.back()->id_task, 0, pos_min, pos_max, snapshot_next_buf());
+            return true;
         }
+
+        return false;
     }
 
     // checkpoint of the whole prompt, call it before the first generated token is decoded
@@ -3346,7 +3413,7 @@ private:
 
     // the sampling on the device and most drafts need the decode of the last token, for MTP its row is in the state of the checkpoint
     bool can_use_ckpt_logits(const server_slot & slot) const {
-        return params_base.checkpoint_tail == 0 && (spec ? ctx_dft != nullptr && can_snapshot() : ctx_dft == nullptr) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+        return params_base.checkpoint_tail == 0 && (spec ? can_snapshot() : ctx_dft == nullptr) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
             !slot.task->params.sampling.backend_sampling && !slot.task->is_parent() && !slot.task->is_child() && slot.task->n_tokens_shared == 0 &&
             lora_all_alora(slot.lora) == false && !slot.need_embd();
     }
@@ -3567,12 +3634,69 @@ private:
         return n_read;
     }
 
+    // the tokens read so far stay in the slot, they are reused if the next prompt starts with them
+    void stop_pre_read() {
+        for (auto & slot : slots) {
+            if (slot.is_processing() && slot.task->pre_read) {
+                SLT_INF(slot, "stop reading ahead for a new task, n_tokens = %d / %d\n", slot.prompt.n_tokens(), slot.task->n_tokens());
+                slot.release();
+            }
+        }
+    }
+
+    // read the start of the next chat turn, only if the server is idle and the slot still has the state of the turn before
+    void launch_pre_read(server_task && task) {
+        // do not start if there is little to gain
+        static constexpr int n_min = 16;
+
+        server_slot * slot = get_slot_by_id(task.id_slot);
+        if (slot == nullptr || !slot->task_prev || slot->task_prev->id != task.id_target || slot->prompt.tokens.has_mtmd || task.n_tokens() >= slot->n_ctx) {
+            return;
+        }
+        for (const auto & other : slots) {
+            if (other.is_processing()) {
+                return;
+            }
+        }
+
+        // tokens that the next turn would have to read without this, a recurrent state goes back to a checkpoint
+        int n_past = slot->prompt.tokens.get_common_prefix(task.tokens);
+        if (n_past > 0 && n_past < slot->prompt.n_tokens()) {
+            const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+            n_past = slot->prompt.get_reuse(n_past, true, n_swa_reuse, pos_min, false).n_past;
+        }
+        if (task.n_tokens() - n_past < n_min) {
+            SLT_TRC(*slot, "no need to read ahead, n_past = %d, n_tokens = %d\n", n_past, task.n_tokens());
+            return;
+        }
+
+        SLT_INF(*slot, "reading ahead, n_past = %d, n_tokens = %d\n", n_past, task.n_tokens());
+        launch_slot_with_task(*slot, std::move(task));
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+
+        switch (task.type) {
+            case SERVER_TASK_TYPE_NEXT_RESPONSE:
+            case SERVER_TASK_TYPE_METRICS:
+            case SERVER_TASK_TYPE_SLOT_GET:
+            case SERVER_TASK_TYPE_GET_LORA:
+            case SERVER_TASK_TYPE_CANCEL:
+            case SERVER_TASK_TYPE_CONTROL:
+                break;
+            default:
+                stop_pre_read();
+        }
+
+        if (task.pre_read) {
+            launch_pre_read(std::move(task));
+            return true;
         }
 
         switch (task.type) {
@@ -4559,7 +4683,12 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const int i_buf = snapshot_buf_draft(slot.id);
+                    ckpt.data_tgt.clear();
+                    ckpt.snapshot_id = i_buf >= 0 ? llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+                    if (ckpt.snapshot_id == 0) {
+                        ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -5041,7 +5170,8 @@ private:
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
                     // make checkpoints only for completion tasks
-                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+                    // not for the text read ahead, they would replace the ones that are needed to regenerate the response
+                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->pre_read;
 
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:
@@ -5123,7 +5253,10 @@ private:
                     };
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // a new task has to wait for one batch when the slot reads ahead
+                    const int32_t n_batch_slot = slot.task->pre_read ? std::min(n_batch, std::max(params_base.pre_read, 1)) : n_batch;
+
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_slot) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5468,9 +5601,11 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        // when reading ahead, do not queue more than one batch on the devices
+        const bool pre_read = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing() && slot.task->pre_read; });
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            if (ret == 0 && (has_output || pre_read)) {
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5629,7 +5764,8 @@ private:
             // release slot because of stop condition
             slot.print_timings();
             send_final_response(slot);
-            if (slot.stats.n_gen == 1 && params_base.checkpoint_tail == 0) {
+            // on_idle() makes the one of a prompt that was read ahead: it would take the snapshot that the next request needs
+            if (slot.stats.n_gen == 1 && params_base.checkpoint_tail == 0 && !slot.task->pre_read) {
                 create_prompt_end_checkpoint(slot, tok_idx);
             }
             slot.release();
@@ -5779,6 +5915,7 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        common_speculative_rollback(spec.get(), slot.id, accepted.size() - 1);
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -5786,7 +5923,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        GGML_ASSERT(load_checkpoint_tgt(slot, ckpt));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -6135,7 +6272,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const json & chat_body) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -6151,6 +6289,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
 
     int32_t sse_ping_interval = params.sse_ping_interval;
+
+    std::shared_ptr<pre_read_job> pre_read;
 
     try {
         std::vector<server_task> tasks;
@@ -6224,6 +6364,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             tasks.push_back(std::move(task));
         }
 
+        if (params.pre_read > 0 && !chat_body.is_null() && files.empty() && tasks.size() == 1 && !tasks[0].is_parent() && tasks[0].params.cache_prompt) {
+            pre_read = pre_read_init(chat_body, tasks[0].params);
+        }
+
         rd.post_tasks(std::move(tasks), chat_session);
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
@@ -6250,6 +6394,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             if (arr.size() == 1) {
                 // if single request, return single object instead of array
                 res->ok(arr[0]);
+                if (pre_read) {
+                    pre_read_post(*pre_read, dynamic_cast<const server_task_result_cmpl_final &>(*all_results.results[0]));
+                }
             } else if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL) {
                 // if multiple results in OAI format, we need to re-format them
                 json & usage   = arr[0]["usage"];
@@ -6306,7 +6453,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+        std::shared_ptr<server_task_result> pre_read_res;
+        if (pre_read && dynamic_cast<server_task_result_cmpl_final *>(first_result.get()) != nullptr) {
+            pre_read_res = std::move(first_result);
+        }
+        res->set_next([this, pre_read, pre_read_res, res_this = res.get(), res_type, sse_ping_interval](std::string & output) mutable -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -6339,6 +6490,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 // check if there is more data
                 if (!rd.has_next()) {
+                    // the client has the whole response by now
+                    if (pre_read && pre_read_res) {
+                        pre_read_post(*pre_read, dynamic_cast<const server_task_result_cmpl_final &>(*pre_read_res));
+                        pre_read_res.reset();
+                    }
                     switch (res_type) {
                         case TASK_RESPONSE_TYPE_NONE:
                         case TASK_RESPONSE_TYPE_OAI_RESP:
@@ -6399,6 +6555,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     } else {
                         output = format_oai_sse(res_json);
                     }
+                    if (pre_read && dynamic_cast<server_task_result_cmpl_final *>(result.get()) != nullptr) {
+                        pre_read_res = std::move(result);
+                    }
                 }
 
                 // has next data, continue
@@ -6415,6 +6574,110 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
 
     return res;
+}
+
+static size_t pre_read_hash(const common_chat_msg & msg) {
+    return std::hash<std::string>()(string_strip(msg.render_content()));
+}
+
+std::shared_ptr<server_routes::pre_read_job> server_routes::pre_read_init(const json & chat_body, const task_params & task_params) {
+    if (!json_value(chat_body, "pre_read", true)) {
+        return nullptr;
+    }
+
+    auto job = std::make_shared<pre_read_job>();
+    job->body = chat_body;
+    job->lora = task_params.lora;
+
+    // does the client send the reasoning of the earlier responses back?
+    bool returned = false;
+    bool dropped  = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_pre_read);
+        for (const auto & msg : common_chat_msgs_parse_oaicompat(chat_body.at("messages"))) {
+            if (msg.role != "assistant") {
+                continue;
+            }
+            if (!msg.reasoning_content.empty()) {
+                returned = true;
+            } else if (std::find(pre_read_reasoning.begin(), pre_read_reasoning.end(), pre_read_hash(msg)) != pre_read_reasoning.end()) {
+                dropped = true;
+            }
+        }
+    }
+    // true in the request itself: the client says that it does not
+    dropped = dropped || params.pre_read_dropped || json_value(chat_body, "pre_read", false);
+
+    job->dropped = dropped && !returned;
+    job->unknown = !dropped && !returned;
+    return job;
+}
+
+void server_routes::pre_read_post(const pre_read_job & job, const server_task_result_cmpl_final & res) {
+    const auto & msg = res.oaicompat_msg;
+    // after a tool call the next request comes soon
+    if (!msg.tool_calls.empty() || res.truncated) {
+        return;
+    }
+
+    if (!msg.reasoning_content.empty()) {
+        {
+            static constexpr size_t n_max = 256;
+            std::lock_guard<std::mutex> lock(mutex_pre_read);
+            pre_read_reasoning.push_back(pre_read_hash(msg));
+            if (pre_read_reasoning.size() > n_max) {
+                pre_read_reasoning.pop_front();
+            }
+        }
+        if (job.unknown) {
+            return;
+        }
+    }
+
+    try {
+        // the next turn is not known: render it with two different user messages and keep the tokens before them
+        llama_tokens tokens;
+        common_chat_session session;
+        for (const char * text : { "a", "Z" }) {
+            json body = job.body;
+            json & messages = body.at("messages");
+            // a partial assistant message at the end was continued
+            if (!messages.empty() && json_value(messages.back(), "role", std::string()) == "assistant") {
+                return;
+            }
+            json msg_new = {{"role", "assistant"}, {"content", msg.render_content()}};
+            if (!msg.reasoning_content.empty() && !job.dropped) {
+                msg_new["reasoning_content"] = msg.reasoning_content;
+            }
+            messages.push_back(msg_new);
+            messages.push_back({{"role", "user"}, {"content", text}});
+
+            std::vector<raw_buffer> files;
+            oaicompat_chat_params_parse(ctx_server.vocab, body, meta->chat_params, files, session);
+            const llama_tokens cur = tokenize_chat_prompt(ctx_server.vocab, nullptr, session, files, params.chat_input_special, ctx_server.init_opt).get_text_tokens();
+            if (tokens.empty()) {
+                tokens = cur;
+            } else {
+                tokens.resize(std::mismatch(tokens.begin(), tokens.begin() + std::min(tokens.size(), cur.size()), cur.begin()).first - tokens.begin());
+            }
+        }
+        if (tokens.empty()) {
+            return;
+        }
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id                = queue_tasks.get_new_id();
+        task.id_target         = res.id;
+        task.id_slot           = res.id_slot;
+        task.pre_read          = true;
+        task.tokens            = server_tokens(tokens, false);
+        task.params.lora       = job.lora;
+        task.params.n_predict  = 0;
+        task.params.message_spans = task.tokens.find_message_spans(session.message_delimiters());
+        queue_tasks.post(std::move(task));
+    } catch (const std::exception & e) {
+        SRV_WRN("cannot read ahead: %s\n", e.what());
+    }
 }
 
 std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass_sleep) {
@@ -6870,7 +7133,8 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session,
+            body);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -6933,7 +7197,8 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session,
+            body);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -7233,7 +7498,8 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            session);
+            session,
+            body);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {

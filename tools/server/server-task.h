@@ -187,6 +187,9 @@ struct server_task {
     // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
     int32_t n_tokens_shared = 0;
 
+    // reads the start of the next chat turn after task id_target, nobody waits for the result and any other task stops it
+    bool pre_read = false;
+
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
