@@ -1892,6 +1892,7 @@ bool llama_context::h_nextn_dev_alloc() {
 
     auto reset = [&]() {
         h_nextn_dev     = nullptr;
+        h_nextn_row0    = 0;
         h_nextn_dev_dev = nullptr;
         h_nextn_backend = nullptr;
         buf_h_nextn_dev.reset();
@@ -1928,7 +1929,7 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max + h_nextn_extra);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -1965,6 +1966,14 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
     cparams.embeddings_nextn_dev = value;
 
     return h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
+}
+
+bool llama_context::set_embeddings_nextn_row0(int32_t row0) {
+    if (h_nextn_dev == nullptr || row0 < 0 || row0 + (int64_t) cparams.n_batch > h_nextn_dev->ne[1]) {
+        return false;
+    }
+    h_nextn_row0 = row0;
+    return true;
 }
 
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
@@ -2761,6 +2770,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         ggml_status status;
+
+        if (write_h_nextn && ubatch.data) {
+            ubatch.data->nextn_row0 = h_nextn_row0;
+        }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
@@ -5617,6 +5630,14 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
+}
+
+void llama_set_embeddings_nextn_dev_extra(llama_context * ctx, uint32_t n_rows) {
+    ctx->set_embeddings_nextn_dev_extra(n_rows);
+}
+
+bool llama_set_embeddings_nextn_row0(llama_context * ctx, int32_t row0) {
+    return ctx->set_embeddings_nextn_row0(row0);
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {

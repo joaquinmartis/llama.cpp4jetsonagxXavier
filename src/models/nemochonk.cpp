@@ -264,21 +264,16 @@ void llama_model_nemochonk::graph::set_layer_backend(ggml_tensor * t, int il) {
     }
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_embd() {
+// the rows of the embeddings on the device of layer il, or nullptr if they cannot be sent as Q8_0
+ggml_tensor * llama_model_nemochonk::graph::build_embd_packed(ggml_tensor * tokens, int il) {
     ggml_tensor * table = model.tok_embd;
     const bool packed = (split_pack_flags() & 1) && n_tokens >= SPLIT_PACK_MIN_TOKENS && sched != nullptr &&
         ubatch.token && !ubatch.embd && !ubatch.embd_row && loras->empty() && hdmd == nullptr &&
         table->type == GGML_TYPE_Q8_0 && table->buffer != nullptr && ggml_backend_buffer_is_host(table->buffer) &&
-        ggml_backend_dev_type(model.dev_layer(0)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU;
     if (!packed) {
-        return build_inp_embd(table);
+        return nullptr;
     }
-
-    auto input = std::make_unique<llm_graph_input_embd>(n_embd);
-    input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    cb(input->tokens, "inp_tokens", -1);
-    ggml_set_input(input->tokens);
-    res->t_inp_tokens = input->tokens;
 
     // the same memory as another type, a row of Q8_0 as I32 values
     auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0) {
@@ -295,17 +290,31 @@ ggml_tensor * llama_model_nemochonk::graph::build_embd() {
     // in host memory, the table must not be copied to a device
     ggml_backend_t backend_cpu = ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1);
     auto * ids  = view_as(table, GGML_TYPE_I32, table->nb[1]/sizeof(int32_t));
-    auto * rows = ggml_get_rows(ctx0, ids, input->tokens);
+    auto * rows = ggml_get_rows(ctx0, ids, tokens);
     auto * q8   = view_as(rows, table->type, n_embd);
     for (auto * t : { ids, rows, q8 }) {
         ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu);
     }
     ggml_build_forward_order(gf, rows);
-    res->add_input(std::move(input));
 
     auto * x = ggml_cast(ctx0, q8, GGML_TYPE_F32);
+    set_layer_backend(x, il);
+    return x;
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_embd() {
+    auto input = std::make_unique<llm_graph_input_embd>(n_embd);
+    input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    auto * x = build_embd_packed(input->tokens, 0);
+    if (x == nullptr) {
+        return build_inp_embd(model.tok_embd);
+    }
+    cb(input->tokens, "inp_tokens", -1);
+    ggml_set_input(input->tokens);
+    res->t_inp_tokens = input->tokens;
+    res->add_input(std::move(input));
+
     cb(x, "embd", -1);
-    set_layer_backend(x, 0);
     res->t_inp_embd = x;
     ggml_build_forward_expand(gf, x);
     return x;
@@ -390,8 +399,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     ggml_set_input(input->tokens);
     ggml_set_input(input->embd);
     input->h = build_inp_embd_state(input.get(), n_embd);
-    auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+    auto * e = build_embd_packed(input->tokens, il);
+    if (e == nullptr) {
+        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+    }
     auto * h = input->h;
+    // LLAMA_MTP_ROWS_F16=1: send the rows to the device of the layer as F16. rounds them, it can only change the drafts
+    static const bool rows_f16 = [] {
+        const char * env = getenv("LLAMA_MTP_ROWS_F16");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    ggml_backend_t h_backend = rows_f16 && input->h_rows && sched ? ggml_backend_sched_get_tensor_backend(sched, h) : nullptr;
+    if (h_backend != nullptr && ggml_backend_get_device(h_backend) != model.dev_layer(il)) {
+        h = ggml_cast(ctx0, h, GGML_TYPE_F16);
+        ggml_backend_sched_set_tensor_backend(sched, h, h_backend);
+        ggml_build_forward_expand(gf, h);
+        h = ggml_cast(ctx0, h, GGML_TYPE_F32);
+        cb(h, "mtp_h_f32", il);
+        set_layer_backend(h, il);
+    }
     res->add_input(std::move(input));
 
     e = build_norm(e, l.nextn.enorm, nullptr, LLM_NORM_RMS, il);

@@ -78,6 +78,7 @@ struct llama_ubatch {
         std::vector<int8_t>         output;
         std::vector<int8_t>         type;
         std::vector<int32_t>        batch_idxs;  // original batch index for each token
+        int32_t                     nextn_row0 = 0; // row of batch index 0 in the h_nextn device buffer
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;

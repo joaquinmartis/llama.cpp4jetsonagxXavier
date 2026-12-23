@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <functional>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -103,6 +105,11 @@ void common_speculative_rollback(common_speculative * spec, llama_seq_id seq_id,
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+
+// the same as common_speculative_get_state, but if the state still has to be computed return true and call fn later, when the memory of
+// the draft context has the tokens up to now. false: use common_speculative_get_state
+bool common_speculative_get_state_later(common_speculative * spec, llama_seq_id seq_id, std::function<void(std::vector<uint8_t> &&)> fn);
+
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
 // print statistics about the speculative decoding

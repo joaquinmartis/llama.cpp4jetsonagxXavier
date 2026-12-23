@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "vecdotq.cuh"
 
 #include <cstdint>
 
@@ -312,6 +313,54 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
     }
 }
 
+// Q6_P and Q5_P: a warp unpacks 4 blocks, a thread the 32 values of a group. The rows are contiguous.
+// The results go through shared memory, so that the threads of a warp write adjacent values.
+template <typename block_t, typename dst_t>
+static __global__ void dequantize_block_qp(const block_t * __restrict__ x, dst_t * __restrict__ y, const int64_t nb) {
+    constexpr int blocks_per_warp = WARP_SIZE/(QK_K/32);
+
+    __shared__ int   vals[WARP_SIZE][8];
+    __shared__ float dm[WARP_SIZE][2]; // scale and offset
+
+    const int     lane = threadIdx.x;
+    const int64_t ib0  = (int64_t) blockIdx.x*blocks_per_warp;
+    const int64_t ib   = ib0 + lane/(QK_K/32);
+    if (ib < nb) {
+        ggml_cuda_qp_unpack(x + ib, lane % (QK_K/32), vals[lane]);
+        const uint32_t dz = x[ib].dz[lane % (QK_K/32)];
+        dm[lane][0] = ggml_cuda_qp_scale(dz);
+        dm[lane][1] = ggml_cuda_qp_scale(dz)*ggml_cuda_qp_zero(x, dz);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int i = 0; i < blocks_per_warp*QK_K; i += 2*WARP_SIZE) {
+        const int     i2 = i + 2*lane;
+        const int64_t iy = ib0*QK_K + i2;
+        if (iy >= nb*QK_K) {
+            return;
+        }
+        const int8_t * v = (const int8_t *) vals + i2;
+        const float d  = dm[i2/32][0];
+        const float m  = dm[i2/32][1];
+        const float x0 = d*v[0] + m;
+        const float x1 = d*v[1] + m;
+        if constexpr (std::is_same_v<dst_t, half>) {
+            *(half2 *) (y + iy) = make_half2(x0, x1);
+        } else {
+            y[iy + 0] = ggml_cuda_cast<dst_t>(x0);
+            y[iy + 1] = ggml_cuda_cast<dst_t>(x1);
+        }
+    }
+}
+
+template <typename block_t, typename dst_t>
+static void dequantize_row_qp_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    constexpr int blocks_per_warp = WARP_SIZE/(QK_K/32);
+    const int64_t nb = k / QK_K;
+    dequantize_block_qp<block_t, dst_t><<<(nb + blocks_per_warp - 1)/blocks_per_warp, WARP_SIZE, 0, stream>>>((const block_t *) vx, y, nb);
+}
+
 template<typename dst_t>
 static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
@@ -540,6 +589,10 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK_K, QR_TQ1_0, dequantize_tq1_0>;
         case GGML_TYPE_TQ2_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ2_0, dequantize_tq2_0>;
+        case GGML_TYPE_Q5_P:
+            return dequantize_row_qp_cuda<block_q5_p>;
+        case GGML_TYPE_Q6_P:
+            return dequantize_row_qp_cuda<block_q6_p>;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
@@ -603,6 +656,10 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK_K, QR_TQ1_0, dequantize_tq1_0>;
         case GGML_TYPE_TQ2_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ2_0, dequantize_tq2_0>;
+        case GGML_TYPE_Q5_P:
+            return dequantize_row_qp_cuda<block_q5_p>;
+        case GGML_TYPE_Q6_P:
+            return dequantize_row_qp_cuda<block_q6_p>;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
@@ -669,6 +726,10 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK_K, QR_TQ1_0, dequantize_tq1_0>;
         case GGML_TYPE_TQ2_0:
             return dequantize_block_cont_cuda<QK_K, QR_TQ2_0, dequantize_tq2_0>;
+        case GGML_TYPE_Q5_P:
+            return dequantize_row_qp_cuda<block_q5_p>;
+        case GGML_TYPE_Q6_P:
+            return dequantize_row_qp_cuda<block_q6_p>;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:

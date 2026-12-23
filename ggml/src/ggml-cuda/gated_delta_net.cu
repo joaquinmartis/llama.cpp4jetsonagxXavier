@@ -876,6 +876,21 @@ static void ggml_cuda_op_gated_delta_net_t(
         }
     }
 
+    // the same without the chunked kernels, for long batches: the kernel without replay skips the columns without state and values
+    // GGML_CUDA_GDN_REPLAY_SPLIT: tokens from which it is used (default 24), 0 = off. It is read for each operation
+    if (src_pend && !rep.keep && rep.st[0] == nullptr && !kda) {
+        const char *  env       = getenv("GGML_CUDA_GDN_REPLAY_SPLIT");
+        const int64_t n_split   = env ? atoi(env) : 24;
+        if (n_split > 0 && n_tokens >= n_split) {
+            gdn_replay_args rep_only = rep;
+            rep_only.keep = true;
+            GDN_LAUNCH_N(false, false, true, 0, rep_only);
+            s_d = state_d;
+            GDN_LAUNCH_N(false, false, false, n_tokens, gdn_replay_args{});
+            return;
+        }
+    }
+
     if (kda) {
         if (keep_rs) {
             GDN_LAUNCH(true, true, false);

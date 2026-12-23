@@ -322,6 +322,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         ml.lazy.mode = params.lazy_mode;
 
+        ml.convert_tensors();
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
 
