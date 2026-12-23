@@ -3210,7 +3210,7 @@ struct common_speculative_impl_ngram_copy : public common_speculative_impl {
         }
     }
 
-    // measured with a hybrid MoE model on an integrated GPU: every token more in the batch costs 0.24 to 0.31 of a batch of one token
+    // estimated for a hybrid MoE model on an integrated GPU: 0.24 (2 tokens, measured) to 0.31 (8) of a batch of one token for each token more
     static float batch_time(int32_t n_tokens) {
         return 1.0f + 0.3f*(n_tokens - 1);
     }
