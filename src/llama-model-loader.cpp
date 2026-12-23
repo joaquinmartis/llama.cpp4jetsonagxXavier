@@ -999,10 +999,29 @@ void llama_model_loader::convert_tensors() {
     }
     LLAMA_LOG_INFO("%s: %.1f MiB -> %.1f MiB, %d tensors keep their type because of their row size\n", __func__,
             size_old/1024.0/1024.0, size_new/1024.0/1024.0, n_skipped);
+
+    // LLAMA_DENSE_STATS=file: the second moments of the inputs, from llama-dense-sens. Without it each weight is rounded to the nearest value
+    const char * path = getenv("LLAMA_DENSE_STATS");
+    if (path != nullptr && *path != '\0') {
+        dense_stats = std::make_unique<llama_dense_stats>();
+        if (!dense_stats->open(path)) {
+            throw std::runtime_error(format("LLAMA_DENSE_STATS: cannot read '%s'", path));
+        }
+        int n_found = 0;
+        int n_total = 0;
+        for (const auto & it : weights_map) {
+            if (it.second.tensor->type != it.second.type_file) {
+                n_total++;
+                n_found += dense_stats->has(it.first, it.second.tensor->ne[0]);
+            }
+        }
+        LLAMA_LOG_INFO("%s: input moments for %d of %d tensors\n", __func__, n_found, n_total);
+    }
 }
 
 // reads a Q8_0 tensor from the file and sets it as cur->type, a few MiB at a time
-static void load_converted_tensor(llama_file & file, const size_t offs, const ggml_type type_file, ggml_tensor * cur) {
+// moments: of the inputs of the tensor, can be null
+static void load_converted_tensor(llama_file & file, const size_t offs, const ggml_type type_file, ggml_tensor * cur, const llama_dense_stats::input * moments) {
     const int64_t n_per_row    = cur->ne[0];
     const int64_t nrows        = ggml_nrows(cur);
     const size_t  row_size_src = ggml_row_size(type_file, n_per_row);
@@ -1027,7 +1046,12 @@ static void load_converted_tensor(llama_file & file, const size_t offs, const gg
                 const int64_t n = std::min(rows_thread, nr - i0);
                 std::vector<float> data(n*n_per_row);
                 to_float(src.data() + i0*row_size_src, data.data(), n*n_per_row);
-                ggml_quantize_chunk(cur->type, data.data(), dst.data() + i0*row_size_dst, 0, n, n_per_row, nullptr);
+                if (moments != nullptr) {
+                    ggml_quantize_qp_moments(cur->type, data.data(), dst.data() + i0*row_size_dst, n, n_per_row,
+                            moments->d.data(), moments->f.data(), (int) moments->r, 3);
+                } else {
+                    ggml_quantize_chunk(cur->type, data.data(), dst.data() + i0*row_size_dst, 0, n, n_per_row, nullptr);
+                }
             }));
         }
         for (auto & task : tasks) {
@@ -1996,7 +2020,9 @@ bool llama_model_loader::load_all_data(
             if (cur->data == nullptr) {
                 throw std::runtime_error(format("LLAMA_DENSE_TYPE: tensor '%s' is mapped from the file, use --no-mmap or offload it", ggml_get_name(cur)));
             }
-            load_converted_tensor(*files.at(weight->idx), weight->offs, weight->type_file, cur);
+            const bool is_qp = cur->type == GGML_TYPE_Q6_P || cur->type == GGML_TYPE_Q5_P;
+            load_converted_tensor(*files.at(weight->idx), weight->offs, weight->type_file, cur,
+                    dense_stats && is_qp ? dense_stats->find(ggml_get_name(cur), cur->ne[0]) : nullptr);
             size_done += n_size;
             continue;
         }
