@@ -1226,8 +1226,40 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+int ggml_cuda_exact_cols() {
+    static const int n = [] {
+        const char * env = getenv("GGML_CUDA_EXACT_COLS");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return n;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    {
+        // The kernel and its tiles depend on the number of queries, and with them the order of the sums: run each query alone.
+        // Only with F16 K and V, so that the converted data needs no memory after dst.
+        const ggml_tensor * Q    = dst->src[0];
+        const ggml_tensor * mask = dst->src[3];
+        const int64_t n_queries  = Q->ne[1];
+        if (n_queries >= 2 && n_queries <= ggml_cuda_exact_cols() && Q->ne[3] == 1 && mask && mask->ne[3] == 1 && mask->ne[1] >= n_queries &&
+                dst->src[1]->type == GGML_TYPE_F16 && dst->src[2]->type == GGML_TYPE_F16 && !dst->src[4] && !dst->src[5]) {
+            GGML_ASSERT(dst->ne[2] == n_queries && ggml_is_contiguous(dst));
+            for (int64_t i = 0; i < n_queries; ++i) {
+                ggml_tensor q1 = *Q;
+                ggml_tensor m1 = *mask;
+                ggml_tensor d1 = *dst;
+                q1.data  = (char *) q1.data + i*q1.nb[1];
+                m1.data  = (char *) m1.data + i*m1.nb[1];
+                d1.data  = (char *) d1.data + i*d1.nb[2];
+                q1.ne[1] = m1.ne[1] = d1.ne[2] = 1;
+                d1.src[0] = &q1;
+                d1.src[3] = &m1;
+                ggml_cuda_flash_attn_ext(ctx, &d1);
+            }
+            return;
+        }
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
