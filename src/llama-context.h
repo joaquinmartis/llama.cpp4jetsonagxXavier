@@ -170,6 +170,8 @@ struct llama_context {
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
+    void set_embeddings_nextn_dev_extra(uint32_t n_rows) { h_nextn_extra = n_rows; }
+    bool set_embeddings_nextn_row0(int32_t row0);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
@@ -575,6 +577,8 @@ private:
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
+    uint32_t                h_nextn_extra = 0; // rows after the ones of a batch and the sequences
+    int32_t                 h_nextn_row0  = 0; // row of the first token of a batch
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
     ggml_backend_t          h_nextn_backend = nullptr;
     ggml_backend_event_ptr  ev_h_nextn_written;

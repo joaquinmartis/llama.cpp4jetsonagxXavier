@@ -184,6 +184,8 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
+
+    bool nextn = false; // rows of the h_nextn device buffer
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {

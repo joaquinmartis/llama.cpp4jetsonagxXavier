@@ -1229,6 +1229,12 @@ extern "C" {
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
 
+    // Rows to add to the h_nextn device buffer after the ones above, call it before llama_set_embeddings_nextn_dev()
+    LLAMA_API void llama_set_embeddings_nextn_dev_extra(struct llama_context * ctx, uint32_t n_rows);
+
+    // The next decodes write the token at batch index r to row row0 + r. Returns false if a batch of n_batch tokens does not fit
+    LLAMA_API bool llama_set_embeddings_nextn_row0(struct llama_context * ctx, int32_t row0);
+
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);

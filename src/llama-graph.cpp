@@ -259,7 +259,7 @@ void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
 
     int64_t * data = (int64_t *) idxs->data;
     for (int64_t i = 0; i < n_tokens; ++i) {
-        data[i] = ubatch->data->batch_idxs[i];
+        data[i] = ubatch->data->batch_idxs[i] + (nextn ? ubatch->data->nextn_row0 : 0);
     }
 }
 
@@ -4812,7 +4812,8 @@ void llm_graph_context::build_h_nextn_dev() const {
 
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 
-    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    inp->nextn = true;
+    inp->idxs  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
     ggml_set_input(inp->idxs);
 
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));

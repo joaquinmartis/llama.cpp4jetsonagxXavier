@@ -3153,8 +3153,18 @@ private:
         }
         // stash the draft's speculative state with the checkpoint
         // before the memory of the draft context, that can lack the last tokens until this call
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        // the draft context can also evaluate the prompt later, this must not wait for it
+        const bool spec_later = common_speculative_get_state_later(spec.get(), slot.id,
+                [ctx = ctx_dft, id = slot.id, weak = std::weak_ptr<common_prompt_checkpoint>(ckpt)](std::vector<uint8_t> && data) {
+            if (auto ckpt = weak.lock()) {
+                ckpt->data_spec = std::move(data);
+                ckpt->update_dft(ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+        });
+        if (!spec_later) {
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
