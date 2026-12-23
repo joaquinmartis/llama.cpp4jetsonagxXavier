@@ -3423,7 +3423,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+#ifdef USE_CUDA_GRAPH
         cuda_ctx->cuda_graphs_make_room(graph_key);
+#endif // USE_CUDA_GRAPH
 
         // Start CUDA graph capture
         {
