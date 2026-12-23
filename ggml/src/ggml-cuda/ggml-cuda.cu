@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-timeline.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -219,6 +220,19 @@ bool ggml_cuda_pool_debug_enabled() {
 static int ggml_cuda_op_offload_min_batch() {
     static const int min_batch = ggml_cuda_env_int("GGML_OP_OFFLOAD_MIN_BATCH", 32);
     return min_batch;
+}
+
+// [TAG_CUDA_MEM_LOG] with GGML_CUDA_MEM_LOG=1, prints the memory that the captured graphs and the pools take
+static bool ggml_cuda_mem_log_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_MEM_LOG");
+    return enabled;
+}
+
+static double ggml_cuda_mem_free_mib() {
+    size_t free  = 0;
+    size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    return free/1024.0/1024.0;
 }
 
 static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device) {
@@ -726,6 +740,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        if (ggml_cuda_mem_log_enabled()) {
+            GGML_LOG_INFO("%s: device %d, pool %.1f MiB (+%.1f), free %.0f MiB\n", "cuda_mem_log", device,
+                    pool_size/1024.0/1024.0, look_ahead_size/1024.0/1024.0, ggml_cuda_mem_free_mib());
+        }
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -879,6 +897,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+            if (ggml_cuda_mem_log_enabled()) {
+                GGML_LOG_INFO("%s: device %d, pool %.1f MiB (+%.1f), free %.0f MiB\n", "cuda_mem_log", device,
+                        pool_size/1024.0/1024.0, reserve_size/1024.0/1024.0, ggml_cuda_mem_free_mib());
+            }
 
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
@@ -989,6 +1011,29 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     }
     it->second->last_used_time = time_now;
     return it->second.get();
+}
+
+// The memory of a captured graph, on the device and on the host, depends on its number of kernels. A new ggml graph can have a new
+// key (always in the RPC server), so the graphs of the previous batches are kept until the eviction above, although most of them are
+// never used again. GGML_CUDA_GRAPH_MAX limits how many are kept, counting the one that is captured, 0 is no limit.
+// Each context that generates needs one. An erased graph that still runs is freed when it completes.
+void ggml_backend_cuda_context::cuda_graphs_make_room(const void * first_node_ptr) {
+    static const int max_graphs = std::max(0, ggml_cuda_env_int("GGML_CUDA_GRAPH_MAX", 0));
+    while (max_graphs > 0) {
+        auto oldest = cuda_graphs.end();
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
+            if (it->first == first_node_ptr) {
+                continue;
+            }
+            if (oldest == cuda_graphs.end() || it->second->last_used_time < oldest->second->last_used_time) {
+                oldest = it;
+            }
+        }
+        if ((int) cuda_graphs.size() <= max_graphs || oldest == cuda_graphs.end()) {
+            return;
+        }
+        cuda_graphs.erase(oldest);
+    }
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
@@ -2436,7 +2481,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 // launched the kernels of the local split, which takes long if the launch queue of the stream is full. Meanwhile the remote device
 // had no work. With GGML_CUDA_ASYNC_ENCODE=1 a worker thread waits for the remote results and launches the kernels, in the order of
 // the calls. It starts with the copy of a large tensor from another type of backend (cpy_tensor_async). While it has jobs,
-// graph_compute, event_record and event_wait are added to them, and all other functions of the backend wait until they are done.
+// graph_compute, event_record, event_wait and get_tensor_async are added to them, and all other functions of the backend wait until they are done.
 
 struct ggml_cuda_event {
     cudaEvent_t event   = nullptr;
@@ -2711,10 +2756,18 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    ggml_backend_cuda_context * cuda_ctx = ggml_cuda_drained_context(backend);
+    ggml_cuda_async_context * cuda_ctx = (ggml_cuda_async_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // [TAG_CUDA_ASYNC_ENCODE] e.g. the logits of a ubatch, without this the caller waits until the graph is launched
+    if (!cuda_ctx->idle()) {
+        cuda_ctx->push([cuda_ctx, data, src = (const char *) tensor->data + offset, size] {
+            CUDA_CHECK(cudaMemcpyAsync(data, src, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+        });
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -3031,6 +3084,13 @@ static int ggml_cuda_launch_queue_ops() {
     return n_ops;
 }
 
+// a mark when the stream reaches this point
+static void ggml_cuda_timeline_mark(ggml_backend_cuda_context * cuda_ctx, const char * mark) {
+    if (ggml_timeline_enabled()) {
+        CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), [](void * arg) { ggml_timeline_mark((const char *) arg, 0); }, (void *) mark));
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3268,6 +3328,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
+            if (ggml_cuda_mem_log_enabled()) {
+                size_t n_captured  = 0;
+                size_t n_instances = 0;
+                for (const auto & it : cuda_ctx->cuda_graphs) {
+                    n_captured  += !it.second->instances.empty();
+                    n_instances += it.second->instances.size();
+                }
+                GGML_LOG_INFO("%s: device %d, captured graph %" PRIu64 " of %d nodes, %zu graphs with %zu parts, free %.0f MiB\n", "cuda_mem_log",
+                        cuda_ctx->device, cgraph->uid, cgraph->n_nodes, n_captured, n_instances, ggml_cuda_mem_free_mib());
+            }
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
@@ -3315,13 +3385,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (!async_ctx->idle()) {
         async_ctx->push([async_ctx, copy = std::make_shared<ggml_cuda_graph_copy>(cgraph)] {
             // without CUDA graphs, they are found by the address of the first node
+            ggml_timeline_mark("launch_begin", copy->graph.n_nodes);
+            ggml_cuda_timeline_mark(async_ctx, "gpu_begin");
             ggml_cuda_graph_evaluate_and_capture(async_ctx, &copy->graph, false, false, nullptr);
+            ggml_cuda_timeline_mark(async_ctx, "gpu_end");
+            ggml_timeline_mark("launch_end", copy->graph.n_nodes);
             async_ctx->convert_scratch_clear();
         });
         return GGML_STATUS_SUCCESS;
     }
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    // before the capture of a CUDA graph, which would repeat the mark
+    ggml_timeline_mark("launch_begin", cgraph->n_nodes);
+    ggml_cuda_timeline_mark(cuda_ctx, "gpu_begin");
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3369,6 +3447,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+#ifdef USE_CUDA_GRAPH
+        cuda_ctx->cuda_graphs_make_room(graph_key);
+#endif // USE_CUDA_GRAPH
+
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -3379,6 +3461,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_timeline_mark(cuda_ctx, "gpu_end");
+    ggml_timeline_mark("launch_end", cgraph->n_nodes);
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
@@ -4059,6 +4143,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
                 if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                    return false;
+                }
+                // several types have no other kernels for large batches
+                if (ggml_is_quantized(a->type) && !ggml_cuda_mmq_type_compiled(a->type)) {
                     return false;
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;

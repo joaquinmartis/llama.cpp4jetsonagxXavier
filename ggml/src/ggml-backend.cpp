@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-timeline.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -20,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
+#include <cinttypes>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +32,32 @@
 #include <sys/sysctl.h>
 #endif
 
+
+bool ggml_timeline_enabled(void) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_TIMELINE");
+        return env != nullptr && env[0] != '\0';
+    }();
+    return enabled;
+}
+
+void ggml_timeline_mark(const char * mark, int64_t value) {
+    if (!ggml_timeline_enabled()) {
+        return;
+    }
+    static FILE * file = [] {
+        FILE * f = fopen(getenv("GGML_TIMELINE"), "a");
+        if (f != nullptr) {
+            setvbuf(f, nullptr, _IOLBF, 512);
+        }
+        return f;
+    }();
+    static std::atomic_int n_threads = 0;
+    static thread_local const int thread = n_threads++;
+    if (file != nullptr) {
+        fprintf(file, "%" PRId64 " %d %s %" PRId64 "\n", ggml_time_us(), thread, mark, value);
+    }
+}
 
 // backend buffer type
 
@@ -2511,6 +2540,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        ggml_timeline_mark("split_begin", split_backend_id);
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2588,6 +2618,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
+        ggml_timeline_mark("split_end", split_backend_id);
 
         prev_backend_id = split_backend_id;
     }
@@ -2850,6 +2881,7 @@ bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    ggml_timeline_mark("alloc_begin", graph->n_nodes);
     ggml_backend_sched_fit_graph(sched, graph);
     GGML_ASSERT(!sched->is_alloc);
 
@@ -2863,6 +2895,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     sched->is_alloc = true;
+    ggml_timeline_mark("alloc_end", graph->n_nodes);
 
     return true;
 }
@@ -2890,9 +2923,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_timeline_mark("sync_begin", 0);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    ggml_timeline_mark("sync_end", 0);
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,

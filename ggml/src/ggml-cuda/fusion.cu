@@ -2076,7 +2076,8 @@ static int ggml_cuda_try_fuse_mmq_fp16_act(ggml_backend_cuda_context * cuda_ctx,
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (ggml_get_src_scale(mm, 0) || !ggml_cuda_should_use_mmq_fp16(mm->src[0], x, mm->src[2], mm, cc)) {
+    if (ggml_get_src_scale(mm, 0) || ggml_cuda_should_use_mmvq_moe_shared(mm->src[0], x, mm->src[2], mm, cc) ||
+            !ggml_cuda_should_use_mmq_fp16(mm->src[0], x, mm->src[2], mm, cc)) {
         return 0;
     }
     // only the first node of a fused group can wait for an async operation

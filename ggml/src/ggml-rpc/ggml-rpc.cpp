@@ -1,5 +1,6 @@
 #include "ggml-rpc.h"
 #include "ggml-impl.h"
+#include "ggml-timeline.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "transport.h"
@@ -16,6 +17,8 @@
 #include <queue>
 #include <type_traits>
 #include <condition_variable>
+#include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -133,8 +136,15 @@ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 // Maximum number of graphs cached per device; client and server must use the same value
 // so that both sides erase the same graph at the same point in the message stream
 // A scheduler gives new uids to its splits for each new graph, so only the splits of the last graph of every context are used again.
-// A graph of a few thousand tensors takes about 1 MiB on the server
-const size_t GRAPH_CACHE_MAX = 32;
+// A graph of a few thousand tensors takes 1 to 2 MiB on the server
+// GGML_RPC_GRAPH_CACHE=N changes it, it must be set to the same number in the client and in the server
+static size_t rpc_graph_cache_max() {
+    static const size_t n = [] {
+        const char * env = getenv("GGML_RPC_GRAPH_CACHE");
+        return env != nullptr ? (size_t) std::min(std::max(atoi(env), 2), 1024) : 32;
+    }();
+    return n;
+}
 
 // graphs by uid, the least recently used one is erased when there is no room
 template <typename T>
@@ -151,7 +161,7 @@ struct rpc_graph_cache {
 
     // the uid must not be cached. the value can be the one of the graph that was erased, to use its memory again
     T & add(uint64_t uid) {
-        if (entries.size() >= GRAPH_CACHE_MAX) {
+        if (entries.size() >= rpc_graph_cache_max()) {
             index.erase(entries.back().first);
             entries.splice(entries.begin(), entries, std::prev(entries.end()));
             entries.front().first = uid;
@@ -675,6 +685,18 @@ public:
         return true;
     }
 
+    // false if there is no element until the deadline
+    bool pop_until(T* out, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cvar.wait_until(lock, deadline, [this] { return !queue.empty() || interrupted; });
+        if (interrupted || queue.empty()) {
+            return false;
+        }
+        *out = queue.front();
+        queue.pop();
+        return true;
+    }
+
     bool try_pop(T* out) {
         std::unique_lock<std::mutex> lock(mutex);
         if (interrupted || queue.empty()) {
@@ -714,6 +736,33 @@ static size_t rpc_pad_size() {
         return env ? (size_t) std::min(std::max(atoi(env), 0), 1024)*1024 : 0;
     }();
     return size;
+}
+
+// [TAG_RPC_OVERLAP]
+// With pipeline parallelism the result of a split is a large tensor that the client downloads (GET_TENSOR). The server had no work
+// while it sent the tensor, because it reads the next command only after the response, and the client sent the next command only after
+// it had received the response. With GGML_RPC_OVERLAP=1
+// - in the server, the download is queued in the stream of the graphs and a thread sends the responses, in the order of the commands.
+//   the data of SET_TENSOR is also received while the graphs compute (GGML_RPC_ASYNC_SET)
+// - in the client, a thread receives the responses, while the dispatcher sends the next commands
+// - the client also keeps the request of the download until the next command, up to RPC_OVERLAP_HOLD_TIME, so that the questions about
+//   the ops of the next graph (SUPPORTS_OP, GET_ALLOC_SIZE) go first. Their responses do not wait then until the graph is computed and
+//   the tensor is sent
+// The messages are the same, so it can be set in only one of the two. Small responses do not use the threads.
+static bool rpc_overlap() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_RPC_OVERLAP");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static constexpr size_t RPC_OVERLAP_MIN_SIZE  = 1024*1024;
+static constexpr auto   RPC_OVERLAP_HOLD_TIME = std::chrono::milliseconds(100);
+
+// the response does not depend on the graphs or on the data of the tensors
+static bool rpc_cmd_is_question(rpc_cmd cmd) {
+    return cmd == RPC_CMD_SUPPORTS_OP || cmd == RPC_CMD_SUPPORTS_OP_BATCH || cmd == RPC_CMD_GET_ALLOC_SIZE || cmd == RPC_CMD_GET_ALLOC_SIZE_BATCH;
 }
 
 static bool discard_data(const socket_ptr & sock, size_t size) {
@@ -792,6 +841,7 @@ private:
         size_t                        output_size;
         const void                  * payload      = nullptr;
         size_t                        payload_size = 0;
+        bool                          can_hold     = false; // the caller does not wait for the message yet
         std::promise<void>            completion;
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
@@ -808,6 +858,25 @@ private:
 
     rpc_msg_queue queue;
     socket_ptr    sock;
+
+    // [TAG_RPC_OVERLAP] responses, events and barriers that the receiver thread completes, in the order of the commands
+    struct rpc_pending {
+        rpc_msg_ptr msg;
+        size_t      unread; // bytes of the pad before the response
+    };
+    message_queue<rpc_pending> pending;
+    std::atomic_int            n_pending = 0; // only the thread of the dispatcher adds to it
+    bool                       overlap   = false;
+    std::thread                receiver;
+    void receive();
+    void push_pending(rpc_msg_ptr msg, size_t unread);
+
+    // a request that is not sent yet, and the events after it
+    std::deque<rpc_msg_ptr>               held;
+    std::chrono::steady_clock::time_point held_until;
+    std::atomic_int                       n_questions = 0; // in the queue of the receiver
+    void release_held();
+    void process(rpc_msg_ptr msg_ptr);
 
     // only used by the thread of the dispatcher
     bool send_pad(bool response);
@@ -847,6 +916,7 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
     msg->input_size = input_size;
     msg->output = output;
     msg->output_size = output_size;
+    msg->can_hold = cmd == RPC_CMD_GET_TENSOR;
     GGML_ASSERT(queue.push(msg));
 }
 
@@ -854,6 +924,7 @@ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
     rpc_event * ev = new rpc_event;
     ev->msg = std::make_shared<rpc_msg>();
     ev->msg->cmd = RPC_CMD_NONE;
+    ev->msg->can_hold = true;
     ev->sf = ev->msg->completion.get_future().share();
     GGML_ASSERT(queue.push(ev->msg));
     return new ggml_backend_event {
@@ -876,6 +947,7 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
     rpc_event * ev = (rpc_event *)event->context;
     ev->msg = std::make_shared<rpc_msg>();
     ev->msg->cmd = RPC_CMD_NONE;
+    ev->msg->can_hold = true;
     ev->sf = ev->msg->completion.get_future().share();
     GGML_ASSERT(queue.push(ev->msg));
 }
@@ -919,6 +991,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
         return false;
     }
     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+    overlap = rpc_overlap() && strcmp(sock->transport_name(), "TCP") == 0;
     running = true;
     thread = std::thread(rpc_dispatcher_trampoline, this);
     return true;
@@ -930,6 +1003,92 @@ bool rpc_dispatcher::send_pad(bool response) {
     return send_rpc_cmd_payload(sock, RPC_CMD_PAD, &response_size, sizeof(response_size), pad.data(), pad.size());
 }
 
+void rpc_dispatcher::receive() {
+    rpc_pending next;
+    while (pending.pop(&next)) {
+        if (next.msg->cmd != RPC_CMD_NONE) {
+            const bool status = discard_data(sock, next.unread) && recv_rpc_rsp(sock, next.msg->output, next.msg->output_size);
+            RPC_STATUS_ASSERT(status);
+            ggml_timeline_mark("rpc_received", next.msg->output_size);
+        }
+        if (rpc_cmd_is_question(next.msg->cmd)) {
+            n_questions--;
+        }
+        next.msg->completion.set_value();
+        next.msg = nullptr;
+        n_pending--;
+    }
+}
+
+void rpc_dispatcher::push_pending(rpc_msg_ptr msg, size_t unread) {
+    if (!receiver.joinable()) {
+        receiver = std::thread([this] { receive(); });
+    }
+    n_pending++;
+    if (rpc_cmd_is_question(msg->cmd)) {
+        n_questions++;
+    }
+    GGML_ASSERT(pending.push({ std::move(msg), unread }));
+}
+
+void rpc_dispatcher::release_held() {
+    while (!held.empty()) {
+        rpc_msg_ptr msg = std::move(held.front());
+        held.pop_front();
+        process(std::move(msg));
+    }
+}
+
+void rpc_dispatcher::process(rpc_msg_ptr msg_ptr) {
+    if (msg_ptr->cmd != RPC_CMD_NONE) {
+        LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+                 rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+        const bool trace = rpc_log_debug_level() >= 3;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool timeline = ggml_timeline_enabled();
+        const std::string mark = timeline ? rpc_cmd_name(msg_ptr->cmd) : "";
+        if (timeline) {
+            ggml_timeline_mark(("rpc_send:" + mark).c_str(), msg_ptr->input_size + msg_ptr->payload_size);
+        }
+        if (msg_ptr->output) {
+            bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
+            // the pad of the previous response comes before this response
+            const size_t unread = pad_unread;
+            pad_unread = 0;
+            status = status && (pad.empty() || send_pad(true));
+            if (overlap && (msg_ptr->output_size >= RPC_OVERLAP_MIN_SIZE || n_pending > 0)) {
+                RPC_STATUS_ASSERT(status);
+                push_pending(std::move(msg_ptr), unread);
+                return;
+            }
+            status = status && discard_data(sock, unread) && recv_rpc_rsp(sock, msg_ptr->output, msg_ptr->output_size);
+            RPC_STATUS_ASSERT(status);
+            ggml_timeline_mark("rpc_received", msg_ptr->output_size);
+        } else {
+            bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+            const bool graph = msg_ptr->cmd == RPC_CMD_GRAPH_COMPUTE || msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE;
+            if (status && graph && !pad.empty() && queue.empty()) {
+                status = send_pad(false);
+            }
+            RPC_STATUS_ASSERT(status);
+            if (timeline) {
+                ggml_timeline_mark(("rpc_sent:" + mark).c_str(), msg_ptr->input_size + msg_ptr->payload_size);
+            }
+        }
+        if (trace) {
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
+            LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
+        }
+    } else {
+        LOG_DBG3("[%s] sync barrier\n", __func__);
+        if (n_pending > 0) {
+            push_pending(std::move(msg_ptr), 0);
+            return;
+        }
+    }
+    msg_ptr->completion.set_value();
+}
+
 void rpc_dispatcher::work() {
     pad.resize(rpc_pad_size());
     auto last_cmd = std::chrono::steady_clock::now();
@@ -938,7 +1097,18 @@ void rpc_dispatcher::work() {
         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
         const bool spin = busy_spin_users.load(std::memory_order_relaxed) != 0 &&
                           std::chrono::steady_clock::now() - last_cmd < RPC_BUSY_SPIN_IDLE_TIME;
-        if (spin) {
+        if (!held.empty()) {
+            const bool wait_answer = n_questions > 0;
+            if (wait_answer) {
+                held_until = std::chrono::steady_clock::now() + RPC_OVERLAP_HOLD_TIME;
+            }
+            if (!queue.pop_until(&msg_ptr, held_until)) {
+                if (!wait_answer || !running) {
+                    release_held();
+                }
+                continue;
+            }
+        } else if (spin) {
             if (!queue.try_pop(&msg_ptr)) {
                 rpc_cpu_relax();
                 continue;
@@ -946,36 +1116,24 @@ void rpc_dispatcher::work() {
         } else if (!queue.pop(&msg_ptr)) {
             break;
         }
-        if (msg_ptr->cmd != RPC_CMD_NONE) {
-            LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
-                     rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
-            const bool trace = rpc_log_debug_level() >= 3;
-            const auto t0 = std::chrono::steady_clock::now();
-            if (msg_ptr->output) {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
-                // the pad of the previous response comes before this response
-                const size_t unread = pad_unread;
-                pad_unread = 0;
-                status = status && (pad.empty() || send_pad(true));
-                status = status && discard_data(sock, unread) && recv_rpc_rsp(sock, msg_ptr->output, msg_ptr->output_size);
-                RPC_STATUS_ASSERT(status);
-            } else {
-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
-                const bool graph = msg_ptr->cmd == RPC_CMD_GRAPH_COMPUTE || msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE;
-                if (status && graph && !pad.empty() && queue.empty()) {
-                    status = send_pad(false);
-                }
-                RPC_STATUS_ASSERT(status);
+        if (!held.empty()) {
+            if (msg_ptr->cmd == RPC_CMD_NONE && msg_ptr->can_hold) {
+                held.push_back(std::move(msg_ptr));
+                continue;
             }
-            if (trace) {
-                const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
-                LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
+            if (!rpc_cmd_is_question(msg_ptr->cmd)) {
+                release_held();
             }
-        } else {
-            LOG_DBG3("[%s] sync barrier\n", __func__);
         }
-        msg_ptr->completion.set_value();
+        if (overlap && msg_ptr->can_hold && msg_ptr->cmd == RPC_CMD_GET_TENSOR && msg_ptr->output_size >= RPC_OVERLAP_MIN_SIZE) {
+            held_until = std::chrono::steady_clock::now() + RPC_OVERLAP_HOLD_TIME;
+            held.push_back(std::move(msg_ptr));
+            continue;
+        }
+        process(std::move(msg_ptr));
         last_cmd = std::chrono::steady_clock::now();
+        // the next question can follow after some work on the graph
+        held_until = last_cmd + RPC_OVERLAP_HOLD_TIME;
     }
 }
 
@@ -985,6 +1143,10 @@ rpc_dispatcher::~rpc_dispatcher() {
     sock = nullptr;
     if (thread.joinable()) {
         thread.join();
+    }
+    pending.interrupt();
+    if (receiver.joinable()) {
+        receiver.join();
     }
 }
 
@@ -1723,6 +1885,78 @@ static bool rpc_check_node(const ggml_tensor * node) {
     return true;
 }
 
+// [TAG_RPC_OVERLAP] sends responses in a thread, in the order of the calls to push()
+class rpc_sender {
+public:
+    ~rpc_sender() {
+        if (thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+            }
+            cv.notify_all();
+            thread.join();
+        }
+    }
+
+    // job returns false if the connection failed, the next ones do not run then
+    // returns the number of the job for wait()
+    uint64_t push(std::function<bool()> job) {
+        if (!thread.joinable()) {
+            thread = std::thread([this] { work(); });
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        jobs.push_back(std::move(job));
+        cv.notify_all();
+        return ++n_pushed;
+    }
+
+    bool wait(uint64_t job) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] { return n_done >= job; });
+        return ok;
+    }
+
+    // before a response that is not sent by the thread
+    bool drain() {
+        return !thread.joinable() || wait(n_pushed);
+    }
+
+    bool idle() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return n_done == n_pushed;
+    }
+
+private:
+    void work() {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            cv.wait(lock, [&] { return stop || !jobs.empty(); });
+            if (jobs.empty()) {
+                return;
+            }
+            std::function<bool()> job = std::move(jobs.front());
+            jobs.pop_front();
+            const bool run = ok;
+            lock.unlock();
+            const bool res = run && job();
+            lock.lock();
+            ok = res;
+            n_done++;
+            cv.notify_all();
+        }
+    }
+
+    std::deque<std::function<bool()>> jobs;
+    std::mutex                        mutex;
+    std::condition_variable           cv;
+    std::thread                       thread;
+    uint64_t                          n_pushed = 0;
+    uint64_t                          n_done   = 0;
+    bool                              ok       = true;
+    bool                              stop     = false;
+};
+
 class rpc_server {
 public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
@@ -1730,7 +1964,8 @@ public:
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         const char * env = getenv("GGML_RPC_ASYNC_SET");
-        async_set = this->backends.size() == 1 && env != nullptr && atoi(env) != 0;
+        async_get = this->backends.size() == 1 && rpc_overlap();
+        async_set = this->backends.size() == 1 && (env != nullptr ? atoi(env) != 0 : async_get);
         ggml_init_params params {
             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
             /*.mem_buffer =*/ NULL,
@@ -1753,6 +1988,8 @@ public:
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
+    bool serve_get_tensor(socket_ptr sock);
+    bool serve_pad(socket_ptr sock);
     bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
     bool graph_compute(const std::vector<uint8_t> & input);
@@ -1765,6 +2002,9 @@ public:
     bool ops_batch(rpc_cmd cmd, const std::vector<uint8_t> & input, std::vector<uint64_t> & response);
     bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+
+    // waits for the responses of the previous commands
+    bool send_pending() { return sender.drain(); }
 
     struct stored_graph {
         std::vector<uint8_t>   buffer;
@@ -1840,7 +2080,25 @@ private:
     size_t next_large = 0;
     bool   async_set  = false;
     upload_slot * get_upload_slot(size_t size);
+
+    // host memory of the GET_TENSOR data that is downloaded in order with the graphs and sent by a thread
+    struct download_slot {
+        ggml_backend_buffer_ptr buffer;
+        ggml_backend_event_ptr  event;
+        uint64_t                job = 0; // of the sender
+    };
+    static constexpr size_t DOWNLOAD_MAX_SIZE = 64*1024*1024;
+    std::array<download_slot, 2> downloads;
+    size_t next_download = 0;
+    bool   async_get     = false;
+    bool get_tensor_async(const socket_ptr & sock, const ggml_tensor * tensor, uint64_t offset, size_t size, bool & queued);
+
     ggml_context_ptr req_ctx;
+
+    std::vector<uint8_t> pad;
+
+    // last, so that its thread ends before the memory that it reads is freed
+    rpc_sender sender;
 };
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
@@ -2455,6 +2713,92 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
     return true;
 }
 
+bool rpc_server::get_tensor_async(const socket_ptr & sock, const ggml_tensor * tensor, uint64_t offset, size_t size, bool & queued) {
+    queued = false;
+    download_slot & slot = downloads[next_download];
+    if (slot.job != 0 && !sender.wait(slot.job)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends[0]);
+    if (!slot.event) {
+        slot.event.reset(ggml_backend_event_new(dev));
+    }
+    if (!slot.buffer || ggml_backend_buffer_get_size(slot.buffer.get()) < size) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        slot.buffer.reset();
+        slot.buffer.reset(buft ? ggml_backend_buft_alloc_buffer(buft, size) : nullptr);
+    }
+    if (!slot.event || !slot.buffer) {
+        LOG_WARN("[%s] no host buffer or event, tensors are downloaded synchronously\n", __func__);
+        async_get = false;
+        return true;
+    }
+    next_download = (next_download + 1) % downloads.size();
+
+    void *               data  = ggml_backend_buffer_get_base(slot.buffer.get());
+    ggml_backend_event_t event = slot.event.get();
+    ggml_backend_tensor_get_async(backends[0], tensor, data, offset, size);
+    ggml_backend_event_record(event, backends[0]);
+    slot.job = sender.push([sock, event, data, size] {
+        ggml_backend_event_synchronize(event);
+        ggml_timeline_mark("srv_reply_begin", size);
+        const bool ok = send_msg(sock, data, size);
+        ggml_timeline_mark("srv_reply_end", size);
+        return ok;
+    });
+    queued = true;
+    return true;
+}
+
+bool rpc_server::serve_get_tensor(socket_ptr sock) {
+    rpc_msg_get_tensor_req request;
+    if (!recv_msg(sock, &request, sizeof(request))) {
+        return false;
+    }
+    // the results of the graphs, not e.g. the weights
+    if (async_get && !stored_graphs[0].empty() && request.size >= RPC_OVERLAP_MIN_SIZE && request.size <= DOWNLOAD_MAX_SIZE) {
+        ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+        if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
+            return false;
+        }
+        bool queued;
+        if (!get_tensor_async(sock, tensor, request.offset, request.size, queued)) {
+            return false;
+        }
+        if (queued) {
+            return true;
+        }
+    }
+    std::vector<uint8_t> response;
+    if (!get_tensor(request, response) || !send_pending()) {
+        return false;
+    }
+    ggml_timeline_mark("srv_reply_begin", response.size());
+    const bool ok = send_msg(sock, response.data(), response.size());
+    ggml_timeline_mark("srv_reply_end", response.size());
+    return ok;
+}
+
+bool rpc_server::serve_pad(socket_ptr sock) {
+    // the response goes first, right after the response of the previous command
+    uint64_t input_size;
+    uint64_t response_size;
+    bool ok = sock->recv_data(&input_size, sizeof(input_size)) && input_size >= sizeof(response_size) &&
+              sock->recv_data(&response_size, sizeof(response_size)) && response_size <= 1024*1024;
+    if (ok && response_size > 0) {
+        if (sender.idle()) {
+            pad.resize(response_size);
+            ok = send_pending() && sock->send_data(pad.data(), pad.size()) && sock->flush();
+        } else {
+            sender.push([sock, response_size] {
+                const std::vector<uint8_t> data(response_size);
+                return sock->send_data(data.data(), data.size()) && sock->flush();
+            });
+        }
+    }
+    return ok && discard_data(sock, input_size - sizeof(response_size));
+}
+
 bool rpc_server::get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response) {
     sync_all_backends();
     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
@@ -2508,7 +2852,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const rpc_tensor * tensors = (const rpc_tensor *) tensor_data;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
-    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
+    // graphs with uid == 0 are not cached, see rpc_graph_cache_max for the eviction policy
     if (uid != 0 && stored_graphs[device].find(uid) != nullptr) {
         LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " is already stored\n", __func__, device, uid);
         return false;
@@ -3025,7 +3369,6 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
     sock->update_caps(req.conn_caps);
     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
     std::vector<uint8_t> input;
-    std::vector<uint8_t> pad;
     while (true) {
         if (!sock->recv_data(&cmd, 1)) {
             break;
@@ -3036,8 +3379,18 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             break;
         }
         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+        const std::string mark = ggml_timeline_enabled() ? rpc_cmd_name((enum rpc_cmd)cmd) : "";
+        if (ggml_timeline_enabled()) {
+            ggml_timeline_mark(("srv_cmd:" + mark).c_str(), 0);
+        }
         bool ok = false;
         try {
+            // [TAG_RPC_OVERLAP] the other commands can have a response, which goes after the pending ones
+            const bool any_time = cmd == RPC_CMD_SET_TENSOR || cmd == RPC_CMD_GRAPH_COMPUTE || cmd == RPC_CMD_GRAPH_RECOMPUTE ||
+                                  cmd == RPC_CMD_GET_TENSOR || cmd == RPC_CMD_PAD;
+            if (!any_time && !server.send_pending()) {
+                return;
+            }
             switch (cmd) {
                 case RPC_CMD_DEVICE_COUNT: {
                     const rpc_msg_device_count_rsp response = { (uint32_t) backends.size() };
@@ -3058,19 +3411,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     ok = recv_msg(sock, input) && server.ops_batch((rpc_cmd) cmd, input, response) && send_msg(sock, response.data(), response.size()*sizeof(uint64_t));
                     break;
                 }
-                case RPC_CMD_PAD: {
-                    // the response goes first, right after the response of the previous command
-                    uint64_t input_size;
-                    uint64_t response_size;
-                    ok = sock->recv_data(&input_size, sizeof(input_size)) && input_size >= sizeof(response_size) &&
-                         sock->recv_data(&response_size, sizeof(response_size)) && response_size <= 1024*1024;
-                    if (ok && response_size > 0) {
-                        pad.resize(response_size);
-                        ok = sock->send_data(pad.data(), pad.size()) && sock->flush();
-                    }
-                    ok = ok && discard_data(sock, input_size - sizeof(response_size));
-                    break;
-                }
+                case RPC_CMD_PAD:               ok = server.serve_pad(sock); break;
                 case RPC_CMD_ALLOC_BUFFER:      ok = rpc_serve<RPC_CMD_ALLOC_BUFFER>     (sock, server, &rpc_server::alloc_buffer);      break;
                 case RPC_CMD_GET_ALIGNMENT:     ok = rpc_serve<RPC_CMD_GET_ALIGNMENT>    (sock, server, &rpc_server::get_alignment);     break;
                 case RPC_CMD_GET_MAX_SIZE:      ok = rpc_serve<RPC_CMD_GET_MAX_SIZE>     (sock, server, &rpc_server::get_max_size);      break;
@@ -3083,7 +3424,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_INIT_TENSOR:       ok = rpc_serve<RPC_CMD_INIT_TENSOR>      (sock, server, &rpc_server::init_tensor);       break;
                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor);     break;
                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
-                case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
+                case RPC_CMD_GET_TENSOR:        ok = server.serve_get_tensor(sock); break;
                 case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
                 case RPC_CMD_GRAPH_RECOMPUTE:   ok = rpc_serve<RPC_CMD_GRAPH_RECOMPUTE>  (sock, server, &rpc_server::graph_recompute);   break;
@@ -3099,6 +3440,9 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             // allocation sizes come from the client, e.g. a large GET_TENSOR response
             LOG_ERROR("[%s] %s: out of memory\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
             ok = false;
+        }
+        if (ggml_timeline_enabled()) {
+            ggml_timeline_mark(("srv_done:" + mark).c_str(), 0);
         }
         if (!ok) {
             return;

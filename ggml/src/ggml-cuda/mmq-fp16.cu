@@ -33,8 +33,13 @@ struct mmq_fp16_config {
     static constexpr int nw         = nblocks/nthreads;            // per thread
     static constexpr int nx4        = rows*ktile/8;                // 16 byte pieces of src1 per step
     static constexpr int nx         = (nx4 + nthreads - 1)/nthreads;
+    static constexpr int nround     = ksplit*rowsplit*8*NTILE;     // results of one tile of 8 columns per warp
+    static constexpr int nstore     = NTILE*ld*int(sizeof(half))/(nround*int(sizeof(float))) < ntiles ?
+        NTILE*ld*int(sizeof(half))/(nround*int(sizeof(float))) : ntiles; // tiles whose results fit in the space of the weights
     static constexpr size_t nbytes_shared = size_t(NTILE + rows)*ld*sizeof(half);
+    static constexpr size_t nbytes_cols   = size_t(rows)*2*sizeof(int32_t);
     static_assert(nblocks % nthreads == 0, "bad number of threads");
+    static_assert(ksplit <= 2, "bad number of groups");
     static_assert(size_t(ksplit*rowsplit*8*NTILE)*sizeof(float) <= size_t(NTILE*ld)*sizeof(half), "the results do not fit");
 };
 
@@ -64,6 +69,24 @@ static __device__ __forceinline__ int mxfp4_unpack(const mxfp4_raw & raw, const 
     return int((v[0] >> sh) & 0xFF);
 }
 
+// prmt with 4 byte selectors of 4 bits in s: bits 0-2 select a byte of hi:lo, bit 3 replaces the byte by 8 copies of its highest bit
+static __device__ __forceinline__ uint32_t mxfp4_prmt(const uint32_t lo, const uint32_t hi, const uint32_t s) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(lo), "r"(hi), "r"(s));
+    return r;
+}
+
+// A table for 4 bit values with 8 bytes for each sign needs 3 prmt for 4 values. With 2 tables of 8 bytes and the selectors q and
+// q ^ 0x88888888, one of the 2 bytes comes from its table and the other one is 0 or 255. The bytes of the tables are chosen so that the
+// sum of both minus a constant is the result for both signs, from 0 to 255: there is no carry between bytes and one add is enough.
+
+// The 4 values of the low 16 bits of q as signed bytes, times 2. inv is q ^ 0x88888888.
+// magnitude m > 0: (m + 127) + 0 - 127 = m and 255 + (128 - m) - 127 = 256 - m, for 0 both bytes of the tables are 127
+static __device__ __forceinline__ int mxfp4_signed_bytes(const uint32_t q, const uint32_t inv) {
+    return int(mxfp4_prmt(0x8281807F, 0x8B878583, q) + mxfp4_prmt(0x7D7E7F7F, 0x74787A7C, inv) - 0x7F7F7F7Fu);
+}
+
+template <bool fast>
 static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, const uint32_t offset, half * dst) {
     uint32_t data[4];
     const int e = mxfp4_unpack(raw, offset, data) - 127;
@@ -76,17 +99,25 @@ static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, c
     const uint32_t t1 = ok ? 0x46444240u + uint32_t(e4)*0x01010101u : 0;
     const uint32_t t2 = t0 | 0x80808080u;
     const uint32_t t3 = t1 | 0x80808080u;
+    const uint32_t t4 = t0 + 0x01010101u;
+    const uint32_t t5 = t1 + 0x01010101u;
 
     uint32_t low[8], high[8]; // pairs of FP16 values from the low and from the high nibbles
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint32_t q   = data[i];
-        const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+        const uint32_t sel = fast ? q ^ 0x88888888u : 0x32103210u | ((q & 0x88888888u) >> 1);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const uint32_t pos = __byte_perm(t0, t1, q >> 16*h);
-            const uint32_t neg = __byte_perm(t2, t3, q >> 16*h);
-            const uint32_t b   = __byte_perm(pos, neg, sel >> 16*h);
+            uint32_t b;
+            if (fast) {
+                // high byte m: (m + 128) + 0 - 128 = m and 255 + (m + 1) - 128 = m + 128
+                b = mxfp4_prmt(t2, t3, q >> 16*h) + mxfp4_prmt(t4, t5, sel >> 16*h) - 0x80808080u;
+            } else {
+                const uint32_t pos = __byte_perm(t0, t1, q >> 16*h);
+                const uint32_t neg = __byte_perm(t2, t3, q >> 16*h);
+                b = __byte_perm(pos, neg, sel >> 16*h);
+            }
             low [2*i + h] = __byte_perm(b, 0, 0x2404);
             high[2*i + h] = __byte_perm(b, 0, 0x3414);
         }
@@ -99,7 +130,9 @@ static __device__ __forceinline__ void mxfp4_store_fp16(const mxfp4_raw & raw, c
 }
 
 // tile_spec: tiles with up to C::rows columns, ids_src1/ids_dst: row of src1/dst for each column
-template <typename C>
+// quick_end: the row of dst and the scale of each column are read once at the start, while the block waits for its first weights. At the end
+// the results are written with 16 bytes per access and fewer barriers. dst has to be aligned to 16 bytes.
+template <typename C, bool fast, bool quick_end>
 __launch_bounds__(C::nthreads, C::min_blocks)
 static __global__ void mul_mat_id_mxfp4_fp16(
         const char * __restrict__ x, const half * __restrict__ y, const float * __restrict__ y_scale,
@@ -161,13 +194,21 @@ static __global__ void mul_mat_id_mxfp4_fp16(
     }
 
     load(0);
+
+    float   * col_scale = (float   *) (ys + C::rows*C::ld);
+    int32_t * col_dst   = (int32_t *) (col_scale + C::rows);
+    if (quick_end && tid < ncols) {
+        col_dst  [tid] = ids_dst[ts.col_low + tid];
+        col_scale[tid] = y_scale[ids_src1[ts.col_low + tid]];
+    }
+
     for (int k0 = 0; k0 < ne00; k0 += C::ktile) {
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < C::nw; ++i) {
             const int l = i*C::nthreads + tid;
             constexpr int per_row = C::ktile/QK_MXFP4;
-            mxfp4_store_fp16(next_x[i], x_block(i, k0) & 15, ws + (l/per_row)*C::ld + (l % per_row)*QK_MXFP4);
+            mxfp4_store_fp16<fast>(next_x[i], x_block(i, k0) & 15, ws + (l/per_row)*C::ld + (l % per_row)*QK_MXFP4);
         }
 #pragma unroll
         for (int i = 0; i < C::nx; ++i) {
@@ -200,6 +241,41 @@ static __global__ void mul_mat_id_mxfp4_fp16(
 
     // The results of 8 columns go through the shared memory of the weights, because the layout of the fragments is unspecified.
     float * res = (float *) ws;
+    if (quick_end) {
+#pragma unroll
+        for (int t0 = 0; t0 < C::ntiles; t0 += C::nstore) {
+            __syncthreads();
+#pragma unroll
+            for (int t = t0; t < t0 + C::nstore && t < C::ntiles; ++t) {
+                if (rgroup*C::ntiles + t < ntiles) {
+                    wmma::store_matrix_sync(res + (t - t0)*C::nround + (rgroup*C::ksplit + khalf)*8*NTILE + slice*32, acc[t], NTILE, wmma::mem_row_major);
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int t = t0; t < t0 + C::nstore && t < C::ntiles; ++t) {
+#pragma unroll
+                for (int i = 0; i < 2/C::ksplit; ++i) {
+                    const int l   = i*C::nthreads + tid; // 4 rows each
+                    const int rg  = l/(2*NTILE);
+                    const int c   = (l/(NTILE/4)) % 8;
+                    const int col = (rg*C::ntiles + t)*8 + c;
+                    if (col < ncols) {
+                        const float4 * src = (const float4 *) (res + (t - t0)*C::nround + rg*C::ksplit*8*NTILE) + l % (2*NTILE);
+                        float4 v = src[0];
+#pragma unroll
+                        for (int h = 1; h < C::ksplit; ++h) {
+                            const float4 w = src[h*2*NTILE];
+                            v = make_float4(v.x + w.x, v.y + w.y, v.z + w.z, v.w + w.w);
+                        }
+                        const float s = col_scale[col];
+                        ((float4 *) (dst + col_dst[col]*stride_dst + row0))[l % (NTILE/4)] = make_float4(v.x*s, v.y*s, v.z*s, v.w*s);
+                    }
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int t = 0; t < C::ntiles; ++t) {
         __syncthreads();
@@ -233,7 +309,7 @@ static constexpr size_t mmq_fp16_dp4a_nbytes_shared(const int width, const int n
 // For tiles with few columns: a CUDA block multiplies NTILE rows of one expert with up to width <= COLS columns.
 // The columns are quantized to 8 bits once per CUDA block, with one scale per 32 values like in Q8_1.
 // The MXFP4 blocks of a row are spread over up to 32 threads that add their sums at the end of the row.
-template <int COLS>
+template <int COLS, bool fast>
 __launch_bounds__(MMQ_FP16_DP4A_NTHREADS, COLS <= 4 ? 7 : 5) // registers
 static __global__ void mul_mat_id_mxfp4_dp4a(
         const char * __restrict__ x, const half * __restrict__ y, const float * __restrict__ y_scale,
@@ -273,8 +349,20 @@ static __global__ void mul_mat_id_mxfp4_dp4a(
             const uint32_t a3 = __float2int_rn(v[2*i + 1].y*id) & 0xFF;
             w[i] = int(a0 | (a1 << 8) | (a2 << 16) | (a3 << 24));
         }
-        yq[(2*c + 0)*nb + g] = make_int4(w[0], w[1], w[2], w[3]);
-        yq[(2*c + 1)*nb + g] = make_int4(w[4], w[5], w[6], w[7]);
+        if (fast) {
+            // the order of the 4 bit values: the low 4 bits of a byte are value j, the high 4 bits are value j + 16
+            int o[QK_MXFP4/4];
+#pragma unroll
+            for (int i = 0; i < QK_MXFP4/8; ++i) {
+                o[2*i + 0] = __byte_perm(w[i], w[i + 4], 0x5140);
+                o[2*i + 1] = __byte_perm(w[i], w[i + 4], 0x7362);
+            }
+            yq[(2*c + 0)*nb + g] = make_int4(o[0], o[2], o[4], o[6]);
+            yq[(2*c + 1)*nb + g] = make_int4(o[1], o[3], o[5], o[7]);
+        } else {
+            yq[(2*c + 0)*nb + g] = make_int4(w[0], w[1], w[2], w[3]);
+            yq[(2*c + 1)*nb + g] = make_int4(w[4], w[5], w[6], w[7]);
+        }
         yd[c*nb + g]         = d;
     }
     __syncthreads();
@@ -314,6 +402,15 @@ static __global__ void mul_mat_id_mxfp4_dp4a(
         sum[c] = 0.0f;
     }
 
+    // with fast, x has the values 0, 16, 1, 17 of the 8 values and y has 2, 18, 3, 19
+    const auto values = [](const uint32_t q) {
+        if (fast) {
+            const uint32_t inv = q ^ 0x88888888u;
+            return make_int2(mxfp4_signed_bytes(q, inv), mxfp4_signed_bytes(q >> 16, inv >> 16));
+        }
+        return get_int_from_table_16(q, kvalues_mxfp4);
+    };
+
     load();
     int row = 0;
     int p   = 0;
@@ -332,10 +429,10 @@ static __global__ void mul_mat_id_mxfp4_dp4a(
         for (int i = 0; i < DEPTH; ++i) {
             uint32_t q[4];
             const float dx = ggml_cuda_e8m0_to_fp32(mxfp4_unpack(raw[i], offset[i], q))*0.5f; // the values of the table are doubled
-            const int2  v0 = get_int_from_table_16(q[0], kvalues_mxfp4);
-            const int2  v1 = get_int_from_table_16(q[1], kvalues_mxfp4);
-            const int2  v2 = get_int_from_table_16(q[2], kvalues_mxfp4);
-            const int2  v3 = get_int_from_table_16(q[3], kvalues_mxfp4);
+            const int2  v0 = values(q[0]);
+            const int2  v1 = values(q[1]);
+            const int2  v2 = values(q[2]);
+            const int2  v3 = values(q[3]);
             const int   g  = p*nlanes + part;
 #pragma unroll
             for (int c = 0; c < COLS; ++c) {
@@ -455,50 +552,72 @@ typedef void (*mmq_fp16_launch_t)(
         const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
         const ggml_cuda_mm_id_tile_spec * tile_spec, int n_tiles, int width, ggml_tensor * dst, cudaStream_t stream);
 
-template <typename C>
+// GGML_CUDA_VOLTA_MMQ_FP16_END=1: shorter end of the blocks (see mul_mat_id_mxfp4_fp16), the values are the same.
+// It is read for each operation, so that test-backend-ops can compare values without loading the weights again.
+static bool mmq_fp16_quick_end() {
+    const char * env = getenv("GGML_CUDA_VOLTA_MMQ_FP16_END");
+    return env != nullptr && atoi(env) != 0;
+}
+
+template <typename C, bool fast, bool quick_end>
 static void launch_mul_mat_id_mxfp4_fp16(
         const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
         const ggml_cuda_mm_id_tile_spec * tile_spec, const int n_tiles, const int width, ggml_tensor * dst, cudaStream_t stream) {
     GGML_ASSERT(width <= C::rows);
     const dim3 block_nums(src0->ne[1]/NTILE, n_tiles, 1);
-    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_id_mxfp4_fp16<C>, C::nbytes_shared);
-    mul_mat_id_mxfp4_fp16<C><<<block_nums, C::nthreads, C::nbytes_shared, stream>>>(
+    if (quick_end && ((uintptr_t) dst->data % 16 != 0 || dst->nb[1] % 16 != 0)) {
+        launch_mul_mat_id_mxfp4_fp16<C, fast, false>(src0, y, y_scale, ids_src1, ids_dst, tile_spec, n_tiles, width, dst, stream);
+        return;
+    }
+    const size_t nbytes_shared = C::nbytes_shared + (quick_end ? C::nbytes_cols : 0);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_id_mxfp4_fp16<C, fast, quick_end>), nbytes_shared);
+    mul_mat_id_mxfp4_fp16<C, fast, quick_end><<<block_nums, C::nthreads, nbytes_shared, stream>>>(
         (const char *) src0->data, y, y_scale, ids_src1, ids_dst, tile_spec, (float *) dst->data,
         src0->ne[0], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float));
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int COLS>
+template <int COLS, bool fast>
 static void launch_mul_mat_id_mxfp4_dp4a(
         const ggml_tensor * src0, const half * y, const float * y_scale, const int32_t * ids_src1, const int32_t * ids_dst,
         const ggml_cuda_mm_id_tile_spec * tile_spec, const int n_tiles, const int width, ggml_tensor * dst, cudaStream_t stream) {
     GGML_ASSERT(width <= COLS);
     const dim3 block_nums(src0->ne[1]/NTILE, n_tiles, 1);
     const size_t nbytes_shared = mmq_fp16_dp4a_nbytes_shared(width, src0->ne[0]);
-    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_id_mxfp4_dp4a<COLS>, mmq_fp16_dp4a_nbytes_shared(COLS, MMQ_FP16_Y_NTHREADS*MMQ_FP16_Y_NVAL));
-    mul_mat_id_mxfp4_dp4a<COLS><<<block_nums, MMQ_FP16_DP4A_NTHREADS, nbytes_shared, stream>>>(
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_id_mxfp4_dp4a<COLS, fast>), mmq_fp16_dp4a_nbytes_shared(COLS, MMQ_FP16_Y_NTHREADS*MMQ_FP16_Y_NVAL));
+    mul_mat_id_mxfp4_dp4a<COLS, fast><<<block_nums, MMQ_FP16_DP4A_NTHREADS, nbytes_shared, stream>>>(
         (const char *) src0->data, y, y_scale, ids_src1, ids_dst, tile_spec, (float *) dst->data,
         src0->ne[0], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float), width);
     CUDA_CHECK(cudaGetLastError());
 }
 
+#define MMQ_FP16_LAUNCH(...) { launch_mul_mat_id_mxfp4_fp16<__VA_ARGS__, false, false>, launch_mul_mat_id_mxfp4_fp16<__VA_ARGS__, true, false>, \
+    launch_mul_mat_id_mxfp4_fp16<__VA_ARGS__, false, true> }
+
+// GGML_CUDA_VOLTA_MMQ_FP16_OPEN=1: open the weights with fewer instructions, the values are the same.
+// It is read for each operation, so that test-backend-ops can compare values without loading the weights again.
+static bool mmq_fp16_fast_open() {
+    const char * env = getenv("GGML_CUDA_VOLTA_MMQ_FP16_OPEN");
+    return env != nullptr && atoi(env) != 0;
+}
+
 // The kernels for tiles of more than 8 columns. split: number of groups of 4 warps that share the K of a step (width 16) or the columns.
 static const struct {
     int width, ktile, split;
-    mmq_fp16_launch_t launch;
+    mmq_fp16_launch_t launch[3]; // [1]: fast, [2]: quick_end
 } mmq_fp16_kernels[] = {
-    { 16,  32, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16,  32, 1, 1, 8>> },
-    { 16,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16,  64, 1, 1, 4>> },
-    { 16,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16,  64, 2, 1, 3>> },
-    { 16, 128, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<16, 128, 2, 1, 2>> },
-    { 32,  32, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32,  32, 1, 1, 7>> },
-    { 32,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32,  64, 1, 1, 4>> },
-    { 32,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32,  64, 1, 2, 3>> },
-    { 32, 128, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<32, 128, 1, 2, 2>> },
-    { 48,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<48,  64, 1, 1, 3>> },
-    { 48,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<48,  64, 1, 2, 2>> },
-    { 64,  64, 1, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<64,  64, 1, 1, 2>> },
-    { 64,  64, 2, launch_mul_mat_id_mxfp4_fp16<mmq_fp16_config<64,  64, 1, 2, 2>> },
+    { 16,  32, 1, MMQ_FP16_LAUNCH(mmq_fp16_config<16,  32, 1, 1, 8>) },
+    { 16,  64, 1, MMQ_FP16_LAUNCH(mmq_fp16_config<16,  64, 1, 1, 4>) },
+    { 16,  64, 2, MMQ_FP16_LAUNCH(mmq_fp16_config<16,  64, 2, 1, 3>) },
+    { 16, 128, 2, MMQ_FP16_LAUNCH(mmq_fp16_config<16, 128, 2, 1, 2>) },
+    { 32,  32, 1, MMQ_FP16_LAUNCH(mmq_fp16_config<32,  32, 1, 1, 7>) },
+    { 32,  64, 1, MMQ_FP16_LAUNCH(mmq_fp16_config<32,  64, 1, 1, 4>) },
+    { 32,  64, 2, MMQ_FP16_LAUNCH(mmq_fp16_config<32,  64, 1, 2, 3>) },
+    { 32, 128, 2, MMQ_FP16_LAUNCH(mmq_fp16_config<32, 128, 1, 2, 2>) },
+    { 48,  64, 1, MMQ_FP16_LAUNCH(mmq_fp16_config<48,  64, 1, 1, 3>) },
+    { 48,  64, 2, MMQ_FP16_LAUNCH(mmq_fp16_config<48,  64, 1, 2, 2>) },
+    { 64,  64, 1, MMQ_FP16_LAUNCH(mmq_fp16_config<64,  64, 1, 1, 2>) },
+    { 64,  64, 2, MMQ_FP16_LAUNCH(mmq_fp16_config<64,  64, 1, 2, 2>) },
 };
 
 struct mmq_fp16_tiles {
@@ -510,13 +629,18 @@ struct mmq_fp16_tiles {
         if (n == MM_IDS_MAX_WIDTHS || w < 1 || (n > 0 && w <= width[n - 1])) {
             return false;
         }
+        const bool fast = mmq_fp16_fast_open();
         mmq_fp16_launch_t f = nullptr;
         if (ktile == 0) {
-            f = w <= 4 ? launch_mul_mat_id_mxfp4_dp4a<4> : w <= 8 ? launch_mul_mat_id_mxfp4_dp4a<8> : nullptr;
+            static const mmq_fp16_launch_t dp4a[2][2] = {
+                { launch_mul_mat_id_mxfp4_dp4a<4, false>, launch_mul_mat_id_mxfp4_dp4a<4, true> },
+                { launch_mul_mat_id_mxfp4_dp4a<8, false>, launch_mul_mat_id_mxfp4_dp4a<8, true> },
+            };
+            f = w <= 8 ? dp4a[w > 4][fast] : nullptr;
         }
         for (const auto & k : mmq_fp16_kernels) {
             if (k.width == w && k.ktile == ktile && k.split == split) {
-                f = k.launch;
+                f = k.launch[mmq_fp16_quick_end() ? 2 : fast];
             }
         }
         if (f == nullptr) {

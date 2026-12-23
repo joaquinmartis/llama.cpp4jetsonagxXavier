@@ -1,5 +1,8 @@
 #include "common-context.cuh"
 
+// GGML_CUDA_EXACT_COLS=N: MUL_MAT with F32 weights and attention with 2 to N columns or queries give the bits of single ones
+int ggml_cuda_exact_cols();
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst);
