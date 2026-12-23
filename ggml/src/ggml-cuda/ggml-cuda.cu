@@ -4145,6 +4145,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                     return false;
                 }
+                // several types have no other kernels for large batches
+                if (ggml_is_quantized(a->type) && !ggml_cuda_mmq_type_compiled(a->type)) {
+                    return false;
+                }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
                 // the BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0
                 if (op->type == GGML_TYPE_BF16 && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE) {
