@@ -752,8 +752,16 @@ struct llama_mmap::impl {
                 advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
             }
         }
+        // LLAMA_LAZY_PREFETCH_MIB=N: read the first N MiB of every lazy tensor ahead, the most common tokens have the lowest ids in most vocabularies
+        const char * env_prefetch = getenv("LLAMA_LAZY_PREFETCH_MIB");
+        const size_t lazy_prefetch = env_prefetch ? (size_t) std::max(atoi(env_prefetch), 0) << 20 : 0;
         for (const auto & range : lazy_ranges) {
             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
+            // in parts: the kernel can cut every call to the read-ahead size of the disk
+            const size_t end = std::min(range.second, range.first + lazy_prefetch);
+            for (size_t beg = range.first; beg < end; beg += 128*1024) {
+                advise(beg, std::min(end, beg + 128*1024), POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+            }
         }
         if (numa) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
