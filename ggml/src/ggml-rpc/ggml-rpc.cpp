@@ -450,33 +450,31 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf
 
 // full layout of the op and its sources, without ids, addresses, names and buffers
 // used as the cache key for both supports_op and get_alloc_size
+// it is computed several times for each node of a new graph, so it takes 8 bytes at a time and skips the missing sources
 static uint64_t op_layout_key(const ggml_tensor * op) {
-    struct op_layout_key_tensor {
-        uint32_t type;
-        uint32_t op;
-        int32_t  op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
-        int64_t  ne[GGML_MAX_DIMS];
-        uint64_t nb[GGML_MAX_DIMS];
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    const auto add = [&hash](const uint64_t v) {
+        hash = (hash ^ v) * 0x9e3779b97f4a7c15ULL;
+        hash ^= hash >> 32;
     };
-    op_layout_key_tensor key[1 + GGML_MAX_SRC];
-    memset(key, 0, sizeof(key));
+    static_assert(sizeof(op->op_params) % sizeof(uint64_t) == 0, "op_params must be a multiple of 8 bytes");
+    uint64_t params[sizeof(op->op_params)/sizeof(uint64_t)];
+    memcpy(params, op->op_params, sizeof(params));
+    for (const uint64_t v : params) {
+        add(v);
+    }
     for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
         const ggml_tensor * t = i == 0 ? op : op->src[i - 1];
         if (t == nullptr) {
-            key[i].type = UINT32_MAX;
             continue;
         }
-        key[i].type = t->type;
-        if (i == 0) {
-            key[i].op = t->op;
-            memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
-        }
+        add(((uint64_t) i << 48) | ((uint64_t) (i == 0 ? t->op : 0) << 24) | (uint64_t) t->type);
         for (int j = 0; j < GGML_MAX_DIMS; j++) {
-            key[i].ne[j] = t->ne[j];
-            key[i].nb[j] = t->nb[j];
+            add(t->ne[j]);
+            add(t->nb[j]);
         }
     }
-    return fnv_hash((const uint8_t *)key, sizeof(key));
+    return hash;
 }
 
 // builds a variable-size request; the buffer must not change once queued
