@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <list>
 #include <queue>
 #include <type_traits>
 #include <condition_variable>
@@ -130,8 +131,49 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
 // Maximum number of graphs cached per device; client and server must use the same value
-// so that both sides clear their caches at the same point in the message stream
-const size_t GRAPH_CACHE_MAX = 1024;
+// so that both sides erase the same graph at the same point in the message stream
+// A scheduler gives new uids to its splits for each new graph, so only the splits of the last graph of every context are used again.
+// A graph of a few thousand tensors takes about 1 MiB on the server
+const size_t GRAPH_CACHE_MAX = 32;
+
+// graphs by uid, the least recently used one is erased when there is no room
+template <typename T>
+struct rpc_graph_cache {
+    // nullptr if it is not cached
+    T * find(uint64_t uid) {
+        auto it = index.find(uid);
+        if (it == index.end()) {
+            return nullptr;
+        }
+        entries.splice(entries.begin(), entries, it->second);
+        return &it->second->second;
+    }
+
+    // the uid must not be cached. the value can be the one of the graph that was erased, to use its memory again
+    T & add(uint64_t uid) {
+        if (entries.size() >= GRAPH_CACHE_MAX) {
+            index.erase(entries.back().first);
+            entries.splice(entries.begin(), entries, std::prev(entries.end()));
+            entries.front().first = uid;
+        } else {
+            entries.emplace_front(uid, T{});
+        }
+        index[uid] = entries.begin();
+        return entries.front().second;
+    }
+
+    void clear() {
+        index.clear();
+        entries.clear();
+    }
+
+    bool empty() const {
+        return entries.empty();
+    }
+
+    std::list<std::pair<uint64_t, T>> entries; // the last used one first
+    std::unordered_map<uint64_t, typename std::list<std::pair<uint64_t, T>>::iterator> index;
+};
 
 struct rpc_msg_hello_req {
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
@@ -761,7 +803,8 @@ private:
     };
 
     std::mutex graph_mutex;
-    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
+    struct no_data {};
+    std::unordered_map<uint32_t, rpc_graph_cache<no_data>> graph_uids;
 
     rpc_msg_queue queue;
     socket_ptr    sock;
@@ -1429,18 +1472,13 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
     std::lock_guard<std::mutex> lock(graph_mutex);
     GGML_ASSERT(cgraph->n_nodes > 0);
     auto & device_graph_uids = graph_uids[device];
-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+    bool reuse = cgraph->uid != 0 && device_graph_uids.find(cgraph->uid) != nullptr;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
     if (reuse) {
         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
     } else {
         if (cgraph->uid != 0) {
-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                        __func__, device, device_graph_uids.size());
-                device_graph_uids.clear();
-            }
-            device_graph_uids.insert(cgraph->uid);
+            device_graph_uids.add(cgraph->uid);
         }
         rpc_writer writer = serialize_graph(device, cgraph, this);
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
@@ -1730,7 +1768,7 @@ public:
 
     struct stored_graph {
         std::vector<uint8_t>   buffer;
-        ggml_cgraph          * graph;
+        ggml_cgraph          * graph = nullptr;
     };
 
 private:
@@ -1783,7 +1821,7 @@ private:
     const char * cache_dir;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
-    std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
+    std::vector<rpc_graph_cache<stored_graph>> stored_graphs;
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
@@ -2471,15 +2509,17 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
     // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
-        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                __func__, device, stored_graphs[device].size());
-        stored_graphs[device].clear();
+    if (uid != 0 && stored_graphs[device].find(uid) != nullptr) {
+        LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " is already stored\n", __func__, device, uid);
+        return false;
     }
     stored_graph sg_tmp;
-    stored_graph & sg = uid != 0 ? stored_graphs[device][uid] : sg_tmp;
+    stored_graph & sg = uid != 0 ? stored_graphs[device].add(uid) : sg_tmp;
+    // the graph that was in this memory is gone, also if this one is not valid
+    sg.graph = nullptr;
 
-    size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
+    // the nodes are a part of the tensors
+    size_t buf_size = ggml_tensor_overhead()*n_tensors + ggml_graph_overhead_custom(n_nodes, false);
     if (sg.buffer.size() < buf_size) {
         sg.buffer.resize(buf_size);
     }
@@ -2546,12 +2586,12 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     if (device >= backends.size()) {
         return false;
     }
-    auto it = stored_graphs[device].find(request.uid);
-    if (it == stored_graphs[device].end() || it->second.graph == nullptr) {
+    const stored_graph * sg = stored_graphs[device].find(request.uid);
+    if (sg == nullptr || sg->graph == nullptr) {
         LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " not found\n", __func__, device, request.uid);
         return false;
     }
-    ggml_cgraph * graph = it->second.graph;
+    ggml_cgraph * graph = sg->graph;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
