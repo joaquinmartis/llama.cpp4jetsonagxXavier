@@ -153,6 +153,7 @@ struct llama_model_loader {
     // LLAMA_DENSE_TYPE=regex=type;...: load the 2D Q8_0 tensors that match as another type
     // for each tensor the first regex that matches is used, call it before anything uses the types
     void convert_tensors();
+    void convert_routers();
 
     size_t size_done = 0;
     size_t size_data = 0;
