@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-timeline.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -2480,7 +2481,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 // launched the kernels of the local split, which takes long if the launch queue of the stream is full. Meanwhile the remote device
 // had no work. With GGML_CUDA_ASYNC_ENCODE=1 a worker thread waits for the remote results and launches the kernels, in the order of
 // the calls. It starts with the copy of a large tensor from another type of backend (cpy_tensor_async). While it has jobs,
-// graph_compute, event_record and event_wait are added to them, and all other functions of the backend wait until they are done.
+// graph_compute, event_record, event_wait and get_tensor_async are added to them, and all other functions of the backend wait until they are done.
 
 struct ggml_cuda_event {
     cudaEvent_t event   = nullptr;
@@ -2755,10 +2756,18 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    ggml_backend_cuda_context * cuda_ctx = ggml_cuda_drained_context(backend);
+    ggml_cuda_async_context * cuda_ctx = (ggml_cuda_async_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // [TAG_CUDA_ASYNC_ENCODE] e.g. the logits of a ubatch, without this the caller waits until the graph is launched
+    if (!cuda_ctx->idle()) {
+        cuda_ctx->push([cuda_ctx, data, src = (const char *) tensor->data + offset, size] {
+            CUDA_CHECK(cudaMemcpyAsync(data, src, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+        });
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -3075,6 +3084,13 @@ static int ggml_cuda_launch_queue_ops() {
     return n_ops;
 }
 
+// a mark when the stream reaches this point
+static void ggml_cuda_timeline_mark(ggml_backend_cuda_context * cuda_ctx, const char * mark) {
+    if (ggml_timeline_enabled()) {
+        CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), [](void * arg) { ggml_timeline_mark((const char *) arg, 0); }, (void *) mark));
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3369,7 +3385,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (!async_ctx->idle()) {
         async_ctx->push([async_ctx, copy = std::make_shared<ggml_cuda_graph_copy>(cgraph)] {
             // without CUDA graphs, they are found by the address of the first node
+            ggml_timeline_mark("launch_begin", copy->graph.n_nodes);
+            ggml_cuda_timeline_mark(async_ctx, "gpu_begin");
             ggml_cuda_graph_evaluate_and_capture(async_ctx, &copy->graph, false, false, nullptr);
+            ggml_cuda_timeline_mark(async_ctx, "gpu_end");
+            ggml_timeline_mark("launch_end", copy->graph.n_nodes);
             async_ctx->convert_scratch_clear();
         });
         return GGML_STATUS_SUCCESS;
@@ -3436,7 +3456,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    ggml_timeline_mark("launch_begin", cgraph->n_nodes);
+    ggml_cuda_timeline_mark(cuda_ctx, "gpu_begin");
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_timeline_mark(cuda_ctx, "gpu_end");
+    ggml_timeline_mark("launch_end", cgraph->n_nodes);
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();

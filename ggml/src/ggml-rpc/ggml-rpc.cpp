@@ -1,5 +1,6 @@
 #include "ggml-rpc.h"
 #include "ggml-impl.h"
+#include "ggml-timeline.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "transport.h"
@@ -1008,6 +1009,7 @@ void rpc_dispatcher::receive() {
         if (next.msg->cmd != RPC_CMD_NONE) {
             const bool status = discard_data(sock, next.unread) && recv_rpc_rsp(sock, next.msg->output, next.msg->output_size);
             RPC_STATUS_ASSERT(status);
+            ggml_timeline_mark("rpc_received", next.msg->output_size);
         }
         if (rpc_cmd_is_question(next.msg->cmd)) {
             n_questions--;
@@ -1043,6 +1045,11 @@ void rpc_dispatcher::process(rpc_msg_ptr msg_ptr) {
                  rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
         const bool trace = rpc_log_debug_level() >= 3;
         const auto t0 = std::chrono::steady_clock::now();
+        const bool timeline = ggml_timeline_enabled();
+        const std::string mark = timeline ? rpc_cmd_name(msg_ptr->cmd) : "";
+        if (timeline) {
+            ggml_timeline_mark(("rpc_send:" + mark).c_str(), msg_ptr->input_size + msg_ptr->payload_size);
+        }
         if (msg_ptr->output) {
             bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
             // the pad of the previous response comes before this response
@@ -1056,6 +1063,7 @@ void rpc_dispatcher::process(rpc_msg_ptr msg_ptr) {
             }
             status = status && discard_data(sock, unread) && recv_rpc_rsp(sock, msg_ptr->output, msg_ptr->output_size);
             RPC_STATUS_ASSERT(status);
+            ggml_timeline_mark("rpc_received", msg_ptr->output_size);
         } else {
             bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
             const bool graph = msg_ptr->cmd == RPC_CMD_GRAPH_COMPUTE || msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE;
@@ -1063,6 +1071,9 @@ void rpc_dispatcher::process(rpc_msg_ptr msg_ptr) {
                 status = send_pad(false);
             }
             RPC_STATUS_ASSERT(status);
+            if (timeline) {
+                ggml_timeline_mark(("rpc_sent:" + mark).c_str(), msg_ptr->input_size + msg_ptr->payload_size);
+            }
         }
         if (trace) {
             const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
@@ -2730,7 +2741,10 @@ bool rpc_server::get_tensor_async(const socket_ptr & sock, const ggml_tensor * t
     ggml_backend_event_record(event, backends[0]);
     slot.job = sender.push([sock, event, data, size] {
         ggml_backend_event_synchronize(event);
-        return send_msg(sock, data, size);
+        ggml_timeline_mark("srv_reply_begin", size);
+        const bool ok = send_msg(sock, data, size);
+        ggml_timeline_mark("srv_reply_end", size);
+        return ok;
     });
     queued = true;
     return true;
@@ -2756,7 +2770,13 @@ bool rpc_server::serve_get_tensor(socket_ptr sock) {
         }
     }
     std::vector<uint8_t> response;
-    return get_tensor(request, response) && send_pending() && send_msg(sock, response.data(), response.size());
+    if (!get_tensor(request, response) || !send_pending()) {
+        return false;
+    }
+    ggml_timeline_mark("srv_reply_begin", response.size());
+    const bool ok = send_msg(sock, response.data(), response.size());
+    ggml_timeline_mark("srv_reply_end", response.size());
+    return ok;
 }
 
 bool rpc_server::serve_pad(socket_ptr sock) {
@@ -3359,6 +3379,10 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             break;
         }
         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+        const std::string mark = ggml_timeline_enabled() ? rpc_cmd_name((enum rpc_cmd)cmd) : "";
+        if (ggml_timeline_enabled()) {
+            ggml_timeline_mark(("srv_cmd:" + mark).c_str(), 0);
+        }
         bool ok = false;
         try {
             // [TAG_RPC_OVERLAP] the other commands can have a response, which goes after the pending ones
@@ -3416,6 +3440,9 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             // allocation sizes come from the client, e.g. a large GET_TENSOR response
             LOG_ERROR("[%s] %s: out of memory\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
             ok = false;
+        }
+        if (ggml_timeline_enabled()) {
+            ggml_timeline_mark(("srv_done:" + mark).c_str(), 0);
         }
         if (!ok) {
             return;
