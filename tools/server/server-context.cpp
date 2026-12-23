@@ -3044,21 +3044,47 @@ private:
         return true;
     }
 
+    // a checkpoint inside of the new text of a turn is not worth the copy if the one at the end of the prompt has to take its place
+    bool has_room_for_mid(const server_slot & slot) const {
+        const auto & checkpoints = slot.prompt.checkpoints;
+        const auto n_turn = std::count_if(checkpoints.begin(), checkpoints.end(), [](const auto & ckpt) { return !ckpt->is_mid; });
+        return n_turn + 1 < params_base.n_ctx_checkpoints;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // i_buf: keep the state in this snapshot on the devices until materialize_snapshots(), -1 to copy it to host memory now
     // logits: (optional) of the last token of the prompt
-    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr) {
-        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+    // is_mid: the checkpoint is not at the start or the end of a turn
+    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr, bool is_mid = false) {
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+
+        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+        // before making room, the new checkpoint does not need more of it
+        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+            if ((*it)->n_tokens == n_tokens_new) {
+                SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                is_mid = is_mid && (*it)->is_mid;
+                it = slot.prompt.checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // the checkpoints of the current task, of the last min-step tokens, the oldest one and the last one of the turns before are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            bool has_prev = false;
 
             int64_t next = n_tokens_new;
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
                 const auto & cur = **it;
 
+                const bool is_prev = !has_prev && !cur.is_mid && cur.id_task != id_task;
+                has_prev = has_prev || is_prev;
+
                 const bool keep =
+                    is_prev ||
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
@@ -3078,36 +3104,29 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // an edited message goes back to the end of the turn before it, so the ones inside of a turn go first
+            auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), [](const auto & ckpt) { return ckpt->is_mid; });
+            if (it == slot.prompt.checkpoints.end()) {
+                it = slot.prompt.checkpoints.begin();
+            }
+            const auto & cur = **it;
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+            SLT_WRN(slot, "erasing %s context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n", cur.is_mid ? "mid-turn" : "old",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
-
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if ((*it)->n_tokens == n_tokens_new) {
-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            slot.prompt.checkpoints.erase(it);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
+        cur.is_mid  = is_mid;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+        cur.update_pos(n_tokens_new, pos_min, pos_max);
 
         if (logits != nullptr) {
             cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
@@ -5236,6 +5255,21 @@ private:
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
+                    // the first batch starts at the end of the turn before, the last few tokens are the end of this prompt
+                    const bool is_mid_turn = !is_user_start && n_tokens_start != (int32_t) slot.stats.n_prompt_cached &&
+                        slot.task->n_tokens() - n_tokens_start > std::max(checkpoint_tail, 4);
+                    if (do_checkpoint && is_mid_turn && !has_room_for_mid(slot)) {
+                        do_checkpoint = false;
+                    }
+
+                    // the state was just restored from this checkpoint
+                    if (do_checkpoint && !slot.prompt.checkpoints.empty()) {
+                        const auto & last = *slot.prompt.checkpoints.back();
+                        if (last.n_tokens == n_tokens_start && last.pos_min == pos_min && last.pos_max == pos_max) {
+                            do_checkpoint = false;
+                        }
+                    }
+
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     int i_buf = -1;
@@ -5244,7 +5278,7 @@ private:
                         do_checkpoint = i_buf >= 0;
                     }
                     if (do_checkpoint) {
-                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, i_buf);
+                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, i_buf, nullptr, is_mid_turn);
                     }
                 }
 
