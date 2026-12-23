@@ -3397,6 +3397,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // before the capture of a CUDA graph, which would repeat the mark
+    ggml_timeline_mark("launch_begin", cgraph->n_nodes);
+    ggml_cuda_timeline_mark(cuda_ctx, "gpu_begin");
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -3456,8 +3460,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
-    ggml_timeline_mark("launch_begin", cgraph->n_nodes);
-    ggml_cuda_timeline_mark(cuda_ctx, "gpu_begin");
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
     ggml_cuda_timeline_mark(cuda_ctx, "gpu_end");
     ggml_timeline_mark("launch_end", cgraph->n_nodes);
