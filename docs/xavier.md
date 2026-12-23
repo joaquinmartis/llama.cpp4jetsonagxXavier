@@ -24,7 +24,11 @@ Solo en A:
 
 Opciones de `llama-server`, además del modelo y `--rpc`:
 
-    -ngl 99 -sm layer -ts 47/53 -b 512 -ub 512 -lm dio --ctx-checkpoints 3 -cpt 4
+    -ngl 99 -sm layer -ts 47/53 -b 512 -ub 512 -lm dio --ctx-checkpoints 3 -cpt 4 --cache-ram 0
+
+`--cache-ram 0` es necesario: por defecto el servidor puede guardar hasta 8 GiB de conversaciones en la RAM de A, que tiene alrededor de 1 GiB libre. Todas las mediciones de memoria se hicieron con la caché apagada.
+
+En esta versión `ggml-rpc-server` acumula memoria en B con el uso, igual que la base. Conviene vigilarla y, si queda menos de 1 GiB disponible, reiniciar `ggml-rpc-server` y después `llama-server`.
 
 ## Medido con llama-bench
 
