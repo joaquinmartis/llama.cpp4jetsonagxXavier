@@ -2673,6 +2673,61 @@ float lr_opt::get_lr(float epoch) const {
     return r;
 }
 
+//
+// Prompt split
+//
+
+common_prompt_split::common_prompt_split() {
+    const char * env = getenv("LLAMA_PROMPT_SPLIT");
+    if (env == nullptr || *env == '\0' || strcmp(env, "0") == 0) {
+        return;
+    }
+    if (strcmp(env, "1") == 0) {
+        env = "200:2,600:3,1200:4";
+    }
+    for (const auto & item : string_split<std::string>(env, ',')) {
+        int n_tokens = 0;
+        int n_parts  = 0;
+        char rest    = 0;
+        if (sscanf(item.c_str(), "%d:%d%c", &n_tokens, &n_parts, &rest) != 2 || n_tokens < 1 || n_parts < 1 ||
+                (!table.empty() && n_tokens <= table.back().first)) {
+            LOG_WRN("%s: bad value of LLAMA_PROMPT_SPLIT, it is not used\n", __func__);
+            table.clear();
+            return;
+        }
+        table.emplace_back(n_tokens, n_parts);
+    }
+}
+
+void common_prompt_split::reset() {
+    size   = 0;
+    n_plan = 0;
+    n_max  = 0;
+}
+
+int32_t common_prompt_split::next(int32_t n_left, int32_t n_ubatch) {
+    if (table.empty() || n_left <= 0) {
+        return n_left;
+    }
+    if (n_left != n_plan) {
+        int32_t n_parts = 1;
+        // after a part that is not smaller nobody waits for this one, and more parts only add their fixed cost
+        if (n_left > n_max) {
+            for (const auto & [n_tokens, parts] : table) {
+                if (n_left >= n_tokens) {
+                    n_parts = parts;
+                }
+            }
+        }
+        n_parts = std::max(n_parts, (n_left + n_ubatch - 1)/n_ubatch);
+        size    = (n_left + n_parts - 1)/n_parts;
+    }
+    const int32_t res = std::min(size, n_left);
+    n_plan = n_left - res;
+    n_max  = std::max(n_max, res);
+    return res;
+}
+
 bool common_replay_last_token(struct llama_context * ctx, llama_token last_token, int32_t pos) {
     common_batch batch(ctx);
     batch.add(last_token, pos, 0, true);

@@ -2147,8 +2147,13 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
 
     int n_processed = 0;
 
+    common_prompt_split split;
+
     while (n_processed < n_prompt) {
         int n_tokens = std::min(n_prompt - n_processed, n_batch);
+        if (split.enabled()) {
+            n_tokens = std::min(n_tokens, split.next(n_prompt - n_processed, llama_n_ubatch(ctx)));
+        }
         tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
         for (int i = 1; i < n_tokens; i++) {
             tokens[i] = std::rand() % n_vocab;

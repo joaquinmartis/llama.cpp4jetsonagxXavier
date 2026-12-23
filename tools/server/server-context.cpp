@@ -371,6 +371,9 @@ struct server_slot {
     // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
     int32_t n_tokens_split = -1;
 
+    // LLAMA_PROMPT_SPLIT: sizes of the batches of the prompt
+    common_prompt_split prompt_split;
+
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
@@ -486,6 +489,7 @@ struct server_slot {
         id_task_donor  = -1;
         n_tokens_donor = 0;
         n_tokens_split = -1;
+        prompt_split.reset();
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -5254,7 +5258,32 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     // a new task has to wait for one batch when the slot reads ahead
-                    const int32_t n_batch_slot = slot.task->pre_read ? std::min(n_batch, std::max(params_base.pre_read, 1)) : n_batch;
+                    int32_t n_batch_slot = slot.task->pre_read ? std::min(n_batch, std::max(params_base.pre_read, 1)) : n_batch;
+
+                    // end the batch at the last user message, or at user messages at least min step past the last checkpoint
+                    const auto is_user_break = [&](const int32_t pos) {
+                        if (!do_checkpoint || !spans.is_user_start(pos)) {
+                            return false;
+                        }
+                        const auto & checkpoints = slot.prompt.checkpoints;
+                        return (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) &&
+                                (!checkpoint_short || is_far_from_checkpoint(pos));
+                    };
+
+                    // the parts end where the batch has to end anyway. the text read ahead is not split, every batch of it is waited for
+                    int32_t n_part = 0;
+                    if (slot.prompt_split.enabled() && !slot.task->pre_read) {
+                        const int32_t n_past = slot.prompt.n_tokens();
+                        const int32_t n_end  = slot.task->n_tokens() - (do_checkpoint && checkpoint_short ? checkpoint_tail : 0);
+                        int32_t pos = std::min(n_past + 1, n_end);
+                        while (pos < n_end && !is_user_break(pos)) {
+                            pos++;
+                        }
+                        n_part = slot.prompt_split.next(pos - n_past, n_ubatch);
+                        if (n_part > 0) {
+                            n_batch_slot = std::min(n_batch_slot, batch.size() + n_part);
+                        }
+                    }
 
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_slot) {
                         // get next token to process
@@ -5297,15 +5326,8 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
-                            const auto pos = slot.prompt.n_tokens();
-                            const auto & checkpoints = slot.prompt.checkpoints;
-
-                            if ((pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) &&
-                                    (!checkpoint_short || is_far_from_checkpoint(pos))) {
-                                break;
-                            }
+                        if (is_user_break(slot.prompt.n_tokens())) {
+                            break;
                         }
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
@@ -5380,6 +5402,8 @@ private:
                         // the prompt is not split for it, and the copy is queued on the devices between two batches
                         const int64_t n_left = slot.task->n_tokens() - n_tokens_start;
                         is_mid = checkpoint_tail == 0 && !is_user_start && n_left > 256 && n_left <= 256 + n_batch && is_far_from_checkpoint(n_tokens_start);
+                        // with smaller batches the next one can also be the last with more than 256 tokens after it
+                        is_mid = is_mid && (n_part <= 0 || n_left - n_tokens_cur <= 256);
                         do_checkpoint = do_checkpoint && (is_tail || is_mid || (is_user_start && is_far_from_checkpoint(n_tokens_start)));
                     }
 

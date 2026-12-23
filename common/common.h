@@ -1165,6 +1165,34 @@ struct common_memory {
 };
 
 //
+// Prompt split
+//
+
+// LLAMA_PROMPT_SPLIT: with the layers on two or more devices, a prompt in one ubatch keeps all but one of them idle. In two or more equal
+// ubatches they work at the same time, but each ubatch has a fixed cost. The value is a table "tokens:parts,...": a prompt with that many
+// tokens or more is evaluated in that many parts, and in more if a part would be larger than n_ubatch. Unset or 0: ubatches of n_ubatch
+// tokens and one with the rest. 1: the default table. "1:N": always N parts, to measure the table.
+// The parts are batches of the caller, so that all of them follow the same rule and the compute buffers do not change.
+struct common_prompt_split {
+    common_prompt_split();
+
+    bool enabled() const { return !table.empty(); }
+
+    // tokens for the next batch, n_left: tokens up to the end of the prompt or to where the caller has to end a batch anyway
+    int32_t next(int32_t n_left, int32_t n_ubatch);
+
+    // before a prompt, when the devices are idle
+    void reset();
+
+private:
+    std::vector<std::pair<int32_t, int32_t>> table; // tokens, parts
+
+    int32_t size   = 0; // of the parts of the current plan
+    int32_t n_plan = 0; // tokens of the current plan that were not returned yet
+    int32_t n_max  = 0; // largest part since reset(), the devices may still work on it
+};
+
+//
 // Batch utils
 //
 
