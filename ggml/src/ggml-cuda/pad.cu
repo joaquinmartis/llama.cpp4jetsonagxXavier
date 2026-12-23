@@ -2,6 +2,9 @@
 #include "pad.cuh"
 
 #include <stdint.h>
+#include <stdlib.h>
+
+#include <algorithm>
 
 __device__ __forceinline__ int64_t wrap_around(int64_t coord, int64_t size) {
     return ((coord % size) + size) % size;
@@ -64,11 +67,56 @@ static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t
 }
 
 
+// pad at the end of dim 0 and anywhere in the other dims, four values per thread and several rows per block
+// rows: rows of a block, a divisor of ne1. ne0_4, n00_4: values/4 of a row of dst and of src
+static __global__ void pad_f32_vec4(const float * __restrict__ src, const size_t s01, const size_t s02, const size_t s03, float4 * __restrict__ dst,
+                                    const int lp1, const int rp1, const int lp2, const int rp2, const int lp3, const int rp3,
+                                    const int ne1, const int ne2, const int ne3, const int ne0_4, const int n00_4, const int rows) {
+    const int row = threadIdx.y;
+    const int i0  = threadIdx.x;
+    const int i1  = blockIdx.x*rows + row;
+    const int i23 = blockIdx.y;
+    const int i2  = i23 % ne2;
+    const int i3  = i23 / ne2;
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < n00_4 && i1 >= lp1 && i1 < ne1 - rp1 && i2 >= lp2 && i2 < ne2 - rp2 && i3 >= lp3 && i3 < ne3 - rp3) {
+        v = ((const float4 *) (src + (i3 - lp3)*s03 + (i2 - lp2)*s02 + (i1 - lp1)*s01))[i0];
+    }
+    dst[((int64_t) i23*ne1 + i1)*ne0_4 + i0] = v;
+}
+
+// GGML_CUDA_PAD_VEC4=1: use pad_f32_vec4 if the shape allows it. It is read for each operation, so that a test can compare the kernels
+static bool pad_f32_vec4_cuda(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst, const int lp0, const int rp0,
+                              const int lp1, const int rp1, const int lp2, const int rp2, const int lp3, const int rp3,
+                              const int ne0, const int ne1, const int ne2, const int ne3, const bool circular, cudaStream_t stream) {
+    const char * env = getenv("GGML_CUDA_PAD_VEC4");
+    if (env == nullptr || atoi(env) == 0) {
+        return false;
+    }
+    const int n00 = ne0 - rp0;
+    if (circular || lp0 != 0 || s00 != 1 || ne0 % 4 != 0 || n00 % 4 != 0 || ne0 > 1024 || s01 % 4 != 0 || s02 % 4 != 0 || s03 % 4 != 0 ||
+        (uintptr_t) src % sizeof(float4) != 0 || (uintptr_t) dst % sizeof(float4) != 0 || (int64_t) ne2*ne3 > 65535) {
+        return false;
+    }
+    // blocks of up to 256 threads
+    int rows = std::max(1, std::min(ne1, 1024/ne0));
+    while (ne1 % rows != 0) {
+        rows--;
+    }
+    pad_f32_vec4<<<dim3(ne1/rows, ne2*ne3), dim3(ne0/4, rows), 0, stream>>>(src, s01, s02, s03, (float4 *) dst,
+        lp1, rp1, lp2, rp2, lp3, rp3, ne1, ne2, ne3, ne0/4, n00/4, rows);
+    return true;
+}
+
 static void pad_f32_cuda(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
     const int lp0, const int rp0, const int lp1, const int rp1,
     const int lp2, const int rp2, const int lp3, const int rp3,
     const int ne0, const int ne1, const int ne2, const int ne3,
     const bool circular, cudaStream_t stream) {
+    if (pad_f32_vec4_cuda(src, s00, s01, s02, s03, dst, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, ne0, ne1, ne2, ne3, circular, stream)) {
+        return;
+    }
     int  num_blocks = (ne0 + CUDA_PAD_BLOCK_SIZE - 1) / CUDA_PAD_BLOCK_SIZE;
     dim3 gridDim(num_blocks, std::min(ne1, 65535), std::min(ne2 * ne3, 65535));
     pad_f32<<<gridDim, CUDA_PAD_BLOCK_SIZE, 0, stream>>>(src, s00, s01, s02, s03, dst,

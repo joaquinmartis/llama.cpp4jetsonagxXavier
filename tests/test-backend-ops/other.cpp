@@ -4860,6 +4860,14 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {4, 70000, 1, 1}, 1, 1, false));
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {4, 70000, 1, 1}, 1, 1, true));
     test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {4, 2, 300, 300}, 1, 1, 0, 0, 0, 0, 0, 0, 0, false));
+    // GGML_CUDA_PAD_VEC4: rows of a multiple of 4 values, padded only at the end
+    for (int tfrm : {0, 1, 2}) {
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {128, 24, 1, 33}, 0, 0, 0, 0, 2, 0, 0, 0, tfrm, false));
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {64, 24, 3, 33}, 0, 64, 0, 0, 0, 0, 0, 0, tfrm, false));
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {24, 1, 33, 1}, 0, 0, 0, 2, 0, 0, 0, 0, tfrm, false));
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {12, 7, 5, 3}, 0, 8, 1, 2, 3, 1, 2, 1, tfrm, false));
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {1024, 5, 2, 2}, 0, 0, 0, 0, 0, 1, 1, 0, tfrm, false));
+    }
     test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {3, 2, 2, 1}, 5, 4, 3, 2, 3, 0, 0, 0, 0, true));
     test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {6, 4, 2, 1}, 5, 4, 3, 2, 0, 0, 0, 0, 1, true));
 
