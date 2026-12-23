@@ -497,6 +497,7 @@ struct node_alloc {
 // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
 struct ggml_gallocr_buf_pool {
     int n_users; // the allocators that use the buffers
+    int n_turns; // the ones that take turns with their parent, see ggml_gallocr_set_turns
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
@@ -506,6 +507,7 @@ struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct ggml_gallocr_buf_pool * pool;
     struct vbuffer ** buffers; // [n_buffers], pool->buffers
+    bool turns; // see ggml_gallocr_set_turns
     uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
@@ -610,6 +612,17 @@ bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
     return galloc->pool->n_users > 1;
 }
 
+void ggml_gallocr_set_turns(ggml_gallocr_t galloc) {
+    if (!galloc->turns) {
+        galloc->turns = true;
+        galloc->pool->n_turns++;
+    }
+}
+
+bool ggml_gallocr_buf_pool_shared_no_turns(ggml_gallocr_t galloc) {
+    return galloc->pool->n_users - galloc->pool->n_turns > 1;
+}
+
 bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
     return galloc->alloc_gen == galloc->pool->gen;
 }
@@ -620,6 +633,9 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     }
 
     if (galloc->pool != NULL) {
+        if (galloc->turns) {
+            galloc->pool->n_turns--;
+        }
         ggml_gallocr_buf_pool_release(galloc->pool);
     }
 

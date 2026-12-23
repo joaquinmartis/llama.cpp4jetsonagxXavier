@@ -1313,12 +1313,22 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+// LLAMA_KV_PAD=N, a power of 2: a larger value reads more empty cells, but the graphs that stay allocated (LLAMA_GRAPH_SLOTS) are valid for longer
+static uint32_t llama_kv_pad() {
+    static const uint32_t n_pad = [] {
+        const char * env = getenv("LLAMA_KV_PAD");
+        const int    n   = env ? atoi(env) : 0;
+        return (uint32_t) (n > 256 && (n & (n - 1)) == 0 ? n : 256);
+    }();
+    return n_pad;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = llama_kv_pad();
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1401,7 +1411,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    const uint32_t n_pad_cur = llama_kv_pad();
 
     uint32_t n_max = 0;
 

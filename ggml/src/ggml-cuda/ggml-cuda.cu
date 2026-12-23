@@ -986,6 +986,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 }
 
 #ifdef USE_CUDA_GRAPH
+static int ggml_cuda_graph_max() {
+    static const int max_graphs = std::max(0, ggml_cuda_env_int("GGML_CUDA_GRAPH_MAX", 0));
+    return max_graphs;
+}
+
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
     if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
@@ -997,7 +1002,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     if (time_now >= next_graph_eviction_time) {
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+            // with GGML_CUDA_GRAPH_MAX the captured graphs already have a limit, keep the ones of the generation while the user writes or a long prompt runs
+            const bool keep = ggml_cuda_graph_max() > 0 && !it->second->instances.empty();
+            if (it->first != first_node_ptr && !keep && time_now - it->second->last_used_time >= 10'000'000) {
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -1018,14 +1025,17 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 // never used again. GGML_CUDA_GRAPH_MAX limits how many are kept, counting the one that is captured, 0 is no limit.
 // Each context that generates needs one. An erased graph that still runs is freed when it completes.
 void ggml_backend_cuda_context::cuda_graphs_make_room(const void * first_node_ptr) {
-    static const int max_graphs = std::max(0, ggml_cuda_env_int("GGML_CUDA_GRAPH_MAX", 0));
+    const int max_graphs = ggml_cuda_graph_max();
     while (max_graphs > 0) {
         auto oldest = cuda_graphs.end();
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
             if (it->first == first_node_ptr) {
                 continue;
             }
-            if (oldest == cuda_graphs.end() || it->second->last_used_time < oldest->second->last_used_time) {
+            // first the ones that ran once, like most graphs of a prompt: they have no memory to free, but they must not replace a captured one
+            const bool captured = !it->second->instances.empty();
+            if (oldest == cuda_graphs.end() || (captured == !oldest->second->instances.empty() ?
+                    it->second->last_used_time < oldest->second->last_used_time : !captured)) {
                 oldest = it;
             }
         }

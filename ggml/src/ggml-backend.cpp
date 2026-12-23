@@ -2338,7 +2338,7 @@ static bool ggml_backend_sched_plan_in_use(ggml_backend_sched_t sched) {
         return false;
     }
     const bool fits = ggml_backend_sched_plan_input_slots(sched); // also for the plan after a synchronization
-    return fits && !ggml_gallocr_buf_pool_shared(sched->galloc) &&
+    return fits && !ggml_gallocr_buf_pool_shared_no_turns(sched->galloc) &&
         ggml_gallocr_reserve_n_fit(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
 }
 
@@ -2872,6 +2872,11 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
     sched->galloc = ggml_gallocr_new_child(parent->galloc);
 
     return sched;
+}
+
+void ggml_backend_sched_set_turns(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_turns(sched->galloc);
 }
 
 bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
