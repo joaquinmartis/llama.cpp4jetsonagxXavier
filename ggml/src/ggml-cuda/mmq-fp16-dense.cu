@@ -1,7 +1,9 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-fp16.cuh"
+#include "mmvq.cuh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -260,22 +262,42 @@ static mmq_fp16_dense_launch_t mmq_fp16_dense_kernel(const int cols, const int s
     }
 }
 
+struct mmq_fp16_dense_choice {
+    mmq_fp16_dense_launch_t launch = nullptr;
+    bool mmvq = false; // MMVQ for groups of 8 columns
+};
+
 // GGML_CUDA_VOLTA_Q8_0_FP16: columns[:split] of the tiles, 0 = cuBLAS (default), optionally followed by other tiles for some shapes
 // (rows x K of the weights), for example 256,72x3072:64,3072x4096:0. The tiles are 64, 128 (split 1 or 2) and 256.
-// A minus sign at the start uses the kernel on all NVIDIA GPUs, for tests.
-// It is read for each operation, so that test-backend-ops can compare values without loading the weights again.
-static mmq_fp16_dense_launch_t mmq_fp16_dense_get(const ggml_tensor * src0, const int cc) {
-    const char * s = getenv("GGML_CUDA_VOLTA_Q8_0_FP16");
+// GGML_CUDA_VOLTA_Q8_0_FP16_FEW=N/list: another list for up to N columns, for example 160/128,3072x768:64. The time cuBLAS needs to
+// convert the weights does not depend on the columns, so the kernel can be faster for a short prompt even if it is not for 512 tokens.
+// In this list 8 is MMVQ for groups of 8 columns.
+// A minus sign at the start of a list uses the kernels on all NVIDIA GPUs, for tests.
+// Both are read for each operation, so that test-backend-ops can compare values without loading the weights again.
+static mmq_fp16_dense_choice mmq_fp16_dense_get(const ggml_tensor * src0, const int64_t ncols, const int cc) {
+    const char * name = "GGML_CUDA_VOLTA_Q8_0_FP16_FEW";
+    const char * s    = getenv(name);
+    bool few = false;
+    bool ok  = true;
+    if (s != nullptr && *s != '\0' && strcmp(s, "0") != 0) {
+        int max = 0, n = 0;
+        ok  = sscanf(s, "%d/%n", &max, &n) == 1 && n > 0;
+        few = !ok || ncols <= max;
+        s  += n;
+    }
+    if (!few) {
+        name = "GGML_CUDA_VOLTA_Q8_0_FP16";
+        s    = getenv(name);
+    }
     if (s == nullptr || *s == '\0' || strcmp(s, "0") == 0) {
-        return nullptr;
+        return {};
     }
     const bool any = *s == '-';
     s += any;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA || (!any && cc >= GGML_CUDA_CC_TURING)) {
-        return nullptr;
+        return {};
     }
-    mmq_fp16_dense_launch_t result = nullptr;
-    bool ok = true;
+    mmq_fp16_dense_choice result;
     for (bool first = true; ok; first = false) {
         long long m = 0, k = 0;
         int cols = 0, split = 0, n = 0;
@@ -293,10 +315,12 @@ static mmq_fp16_dense_launch_t mmq_fp16_dense_get(const ggml_tensor * src0, cons
         } else {
             split = cols == 256 ? 4 : cols == 128 ? 2 : 1;
         }
-        const mmq_fp16_dense_launch_t f = mmq_fp16_dense_kernel(cols, split);
-        ok = ok && (cols == 0 || f != nullptr);
+        mmq_fp16_dense_choice c;
+        c.launch = mmq_fp16_dense_kernel(cols, split);
+        c.mmvq   = few && cols == 8;
+        ok = ok && (cols == 0 || c.mmvq || c.launch != nullptr);
         if (ok && (first || (m == src0->ne[1] && k == src0->ne[0]))) {
-            result = f;
+            result = c;
         }
         if (!ok || *s == '\0') {
             break;
@@ -306,10 +330,10 @@ static mmq_fp16_dense_launch_t mmq_fp16_dense_get(const ggml_tensor * src0, cons
     if (!ok) {
         static bool warned = false;
         if (!warned) {
-            GGML_LOG_WARN("%s: bad value of GGML_CUDA_VOLTA_Q8_0_FP16, using cuBLAS\n", __func__);
+            GGML_LOG_WARN("%s: bad value of %s, using cuBLAS\n", __func__, name);
             warned = true;
         }
-        return nullptr;
+        return {};
     }
     return result;
 }
@@ -317,7 +341,11 @@ static mmq_fp16_dense_launch_t mmq_fp16_dense_get(const ggml_tensor * src0, cons
 static constexpr int64_t MMQ_FP16_DENSE_MAX_K = 48*CONVERT_NTHREADS;
 
 bool ggml_cuda_should_use_mmq_fp16_dense(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || mmq_fp16_dense_get(src0, cc) == nullptr) {
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const mmq_fp16_dense_choice choice = mmq_fp16_dense_get(src0, src1->ne[1], cc);
+    if (choice.launch == nullptr && !choice.mmvq) {
         return false;
     }
     return src0->ne[0] % KTILE == 0 && src0->ne[0] <= MMQ_FP16_DENSE_MAX_K && src0->nb[0] == ggml_type_size(src0->type) &&
@@ -331,13 +359,29 @@ void ggml_cuda_mul_mat_fp16_dense(ggml_backend_cuda_context & ctx, const ggml_te
     const int64_t ne10 = src1->ne[0];
     const int64_t ne11 = src1->ne[1];
 
+    const mmq_fp16_dense_choice choice = mmq_fp16_dense_get(src0, ne11, ggml_cuda_info().devices[ctx.device].cc);
+    if (choice.mmvq) {
+        for (int64_t col = 0; col < ne11; col += MMVQ_MAX_BATCH_SIZE) {
+            ggml_tensor y = *src1;
+            ggml_tensor d = *dst;
+            for (ggml_tensor * t : { &y, &d }) {
+                t->data  = (char *) t->data + col*t->nb[1];
+                t->ne[1] = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne11 - col);
+                t->nb[2] = t->ne[1]*t->nb[1];
+                t->nb[3] = t->nb[2];
+            }
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &y, nullptr, &d);
+        }
+        return;
+    }
+
     ggml_cuda_pool_alloc<half>  y(ctx.pool(), ne10*ne11);
     ggml_cuda_pool_alloc<float> y_scale(ctx.pool(), ne11);
     const auto convert_y = ne10 <= 16*CONVERT_NTHREADS ? mmq_fp16_dense_convert_y<16> : mmq_fp16_dense_convert_y<48>;
     convert_y<<<ne11, CONVERT_NTHREADS, 0, stream>>>((const char *) src1->data, y.get(), y_scale.get(), ne10, src1->nb[1]);
     CUDA_CHECK(cudaGetLastError());
 
-    mmq_fp16_dense_get(src0, ggml_cuda_info().devices[ctx.device].cc)(src0, y.get(), y_scale.get(), dst, stream);
+    choice.launch(src0, y.get(), y_scale.get(), dst, stream);
 }
 
 #else
