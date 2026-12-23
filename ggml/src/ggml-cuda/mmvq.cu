@@ -526,7 +526,18 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// Q5_P and Q6_P with one or two columns can use only the warps that have weights to read: with short rows (K = 768 to 4096) two or three of
+// the four warps of a block have none, but they keep the block from being replaced. There is only one iteration, so the sums are the same.
+// small_k: the first of these kernels, or the one with a warp for each row if there is one column. halve_iters: half of its warps
+static constexpr __host__ __device__ bool mmvq_qp_warps(ggml_type type, int ncols_dst, int table_id) {
+    return (type == GGML_TYPE_Q5_P || type == GGML_TYPE_Q6_P) && ncols_dst <= 2 &&
+        (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_TURING);
+}
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+    if (small_k && mmvq_qp_warps(type, ncols_dst, table_id)) {
+        return (ncols_dst == 1 ? 4 : 2) / (halve_iters ? 2 : 1);
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
@@ -697,6 +708,9 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (small_k && mmvq_qp_warps(type, ncols_dst, table_id)) {
+        return ncols_dst == 1 ? 4 : 2;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
             case 2:
@@ -2573,6 +2587,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    [[maybe_unused]] bool qp_warps = false;
     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q5_P || type == GGML_TYPE_Q6_P) {
         const bool volta         = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
         // the only fusion of this kernel is an F32 bias (MUL_MAT + ADD)
@@ -2585,8 +2600,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
         if (type == GGML_TYPE_Q5_P || type == GGML_TYPE_Q6_P) {
             static const bool force_qp = getenv("GGML_CUDA_VOLTA_MMVQ_QP_FORCE") != nullptr;
             force = force_qp;
+            // GGML_CUDA_VOLTA_MMVQ_QP_WARPS=1: mul_mat_vec_q with only the warps that have weights to read, 0 = default
+            const char * env_warps = getenv("GGML_CUDA_VOLTA_MMVQ_QP_WARPS");
+            qp_warps = env_warps != nullptr && atoi(env_warps) != 0 && (volta || (force && GGML_CUDA_CC_IS_NVIDIA(cc))) &&
+                mmvq_qp_warps(type, ncols_dst, table_id);
         }
-        int        rows_per_warp = (volta || (force && GGML_CUDA_CC_IS_NVIDIA(cc))) && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only ? mmvq_volta_rows_per_warp(type) : 0;
+        int        rows_per_warp = !qp_warps && (volta || (force && GGML_CUDA_CC_IS_NVIDIA(cc))) && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only ? mmvq_volta_rows_per_warp(type) : 0;
 
         if constexpr (type == GGML_TYPE_Q8_0) {
             mmvq_q8_0_config config;
@@ -2702,7 +2721,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
 
-                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && (c_promoted || (c_small_k && mmvq_qp_warps(type, c_ncols_dst, MMVQ_PARAMETERS_GENERIC)));
 
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                               nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
@@ -2713,7 +2732,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
+            if (qp_warps && blocks_per_row_x <= 2*blocks_per_iter_1warp) {
+                launch(std::true_type{},  std::true_type{});
+            } else if (should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
             } else if (should_halve_iters()) {
                 launch(std::false_type{}, std::true_type{});
@@ -2722,7 +2743,25 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } break;
         case 2: {
-            constexpr int c_ncols_dst = 2;
+            static constexpr int c_ncols_dst = 2;
+            if constexpr (mmvq_qp_warps(type, c_ncols_dst, MMVQ_PARAMETERS_GENERIC)) {
+                const auto launch = [&](auto halve_iters_tag) {
+                    constexpr bool c_halve_iters = decltype(halve_iters_tag)::value;
+                    const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true, c_halve_iters);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true, c_halve_iters>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd,
+                         stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                };
+                if (qp_warps && blocks_per_row_x <= 2*blocks_per_iter_1warp) {
+                    if (blocks_per_row_x <= blocks_per_iter_1warp) {
+                        launch(std::true_type{});
+                    } else {
+                        launch(std::false_type{});
+                    }
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
