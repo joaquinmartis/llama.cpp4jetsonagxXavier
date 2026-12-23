@@ -13,6 +13,8 @@
 #include <cstring>
 #include <future>
 #include <regex>
+#include <sstream>
+#include <thread>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -926,6 +928,113 @@ llama_model_loader::llama_model_loader(
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
+}
+
+void llama_model_loader::convert_tensors() {
+    const char * env = getenv("LLAMA_DENSE_TYPE");
+    if (env == nullptr || *env == '\0' || files.empty()) {
+        return;
+    }
+
+    std::vector<std::pair<std::regex, ggml_type>> rules;
+    std::istringstream list(env);
+    for (std::string rule; std::getline(list, rule, ';'); ) {
+        if (rule.empty()) {
+            continue;
+        }
+        const size_t pos = rule.rfind('=');
+        ggml_type type = GGML_TYPE_COUNT;
+        for (int i = 0; pos != std::string::npos && i < GGML_TYPE_COUNT; i++) {
+            const char * name = ggml_type_name((ggml_type) i);
+            if (name != nullptr && ggml_blck_size((ggml_type) i) > 0 && rule.compare(pos + 1, std::string::npos, name) == 0) {
+                type = (ggml_type) i;
+            }
+        }
+        if (type == GGML_TYPE_COUNT || ggml_quantize_requires_imatrix(type) || ggml_needs_scale(type)) {
+            throw std::runtime_error(format("LLAMA_DENSE_TYPE: bad rule '%s'", rule.c_str()));
+        }
+        try {
+            rules.emplace_back(std::regex(rule.substr(0, pos)), type);
+        } catch (const std::regex_error & e) {
+            throw std::runtime_error(format("LLAMA_DENSE_TYPE: bad regex in '%s': %s", rule.c_str(), e.what()));
+        }
+    }
+
+    std::map<ggml_type, int> n_converted;
+    int    n_skipped = 0;
+    size_t size_old  = 0;
+    size_t size_new  = 0;
+    for (auto & it : weights_map) {
+        ggml_tensor * t = it.second.tensor;
+        // the token embeddings are read by rows, a smaller type is not faster there
+        if (t->type != GGML_TYPE_Q8_0 || ggml_n_dims(t) != 2 || it.first.compare(0, 10, "token_embd") == 0) {
+            continue;
+        }
+        for (const auto & rule : rules) {
+            if (!std::regex_search(it.first, rule.first)) {
+                continue;
+            }
+            const ggml_type type = rule.second;
+            if (type == t->type) {
+                break;
+            }
+            if (t->ne[0] % ggml_blck_size(type) != 0) {
+                n_skipped++;
+                break;
+            }
+            size_old += ggml_nbytes(t);
+            t->type  = type;
+            t->nb[0] = ggml_type_size(type);
+            t->nb[1] = ggml_row_size(type, t->ne[0]);
+            t->nb[2] = t->nb[1]*t->ne[1];
+            t->nb[3] = t->nb[2];
+            size_new += ggml_nbytes(t);
+            n_converted[type]++;
+            break;
+        }
+    }
+    n_bytes -= size_old - size_new;
+    for (const auto & it : n_converted) {
+        LLAMA_LOG_INFO("%s: %d tensors will be converted to %s\n", __func__, it.second, ggml_type_name(it.first));
+    }
+    LLAMA_LOG_INFO("%s: %.1f MiB -> %.1f MiB, %d tensors keep their type because of their row size\n", __func__,
+            size_old/1024.0/1024.0, size_new/1024.0/1024.0, n_skipped);
+}
+
+// reads a Q8_0 tensor from the file and sets it as cur->type, a few MiB at a time
+static void load_converted_tensor(llama_file & file, const size_t offs, const ggml_type type_file, ggml_tensor * cur) {
+    const int64_t n_per_row    = cur->ne[0];
+    const int64_t nrows        = ggml_nrows(cur);
+    const size_t  row_size_src = ggml_row_size(type_file, n_per_row);
+    const size_t  row_size_dst = ggml_row_size(cur->type, n_per_row);
+    const int     n_threads    = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+    const int64_t rows_thread  = std::max<int64_t>(1, 1024*1024/n_per_row);
+    const int64_t rows_max     = std::min(nrows, rows_thread*n_threads);
+
+    std::vector<uint8_t> src(rows_max*row_size_src);
+    std::vector<uint8_t> dst(rows_max*row_size_dst);
+    const auto to_float = ggml_get_type_traits(type_file)->to_float;
+    ggml_quantize_init(cur->type);
+
+    for (int64_t r0 = 0; r0 < nrows; r0 += rows_max) {
+        const int64_t nr = std::min(rows_max, nrows - r0);
+        file.seek(offs + r0*row_size_src, SEEK_SET);
+        file.read_raw(src.data(), nr*row_size_src);
+
+        std::vector<std::future<void>> tasks;
+        for (int64_t i0 = 0; i0 < nr; i0 += rows_thread) {
+            tasks.push_back(std::async(std::launch::async, [&, i0] {
+                const int64_t n = std::min(rows_thread, nr - i0);
+                std::vector<float> data(n*n_per_row);
+                to_float(src.data() + i0*row_size_src, data.data(), n*n_per_row);
+                ggml_quantize_chunk(cur->type, data.data(), dst.data() + i0*row_size_dst, 0, n, n_per_row, nullptr);
+            }));
+        }
+        for (auto & task : tasks) {
+            task.get();
+        }
+        ggml_backend_tensor_set(cur, dst.data(), r0*row_size_dst, nr*row_size_dst);
+    }
 }
 
 std::string llama_model_loader::get_arch_name() const {
@@ -1882,6 +1991,15 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (weight->type_file != weight->tensor->type) {
+            if (cur->data == nullptr) {
+                throw std::runtime_error(format("LLAMA_DENSE_TYPE: tensor '%s' is mapped from the file, use --no-mmap or offload it", ggml_get_name(cur)));
+            }
+            load_converted_tensor(*files.at(weight->idx), weight->offs, weight->type_file, cur);
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

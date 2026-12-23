@@ -508,7 +508,8 @@ struct ggml_cuda_q8_0_routes {
 static const ggml_cuda_q8_0_route * ggml_cuda_get_q8_0_route(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
     // read for each operation, so that test programs can compare values
     const char * env = getenv("GGML_CUDA_XAVIER_Q8_0_ROUTES");
-    if (env == nullptr || *env == '\0' || strcmp(env, "0") == 0 || src0->type != GGML_TYPE_Q8_0 || src1->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
+    if (env == nullptr || *env == '\0' || strcmp(env, "0") == 0 || 
+            (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q5_P && src0->type != GGML_TYPE_Q6_P) || src1->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
         return nullptr;
     }
     static thread_local ggml_cuda_q8_0_routes routes;

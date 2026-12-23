@@ -2036,3 +2036,56 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }
+
+// Unpack Q6_P and Q5_P into the Q8_0 SRAM layout (256 weights/block = MMQ_ITER_K), a thread writes the 32 values of a group and their scale.
+template <ggml_type type, typename block_t, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_qp(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int groups = QK_K / QK8_1; // one thread per group
+    constexpr int nrows  = warp_size / groups;
+    static_assert(MMQ_ITER_K == QK_K && groups * QI8_0 == 2 * MMQ_TILE_NE_K, "one block per iteration is needed");
+
+    const int t = threadIdx.x % groups;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/groups;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_t * bxi = (const block_t *) x + kbx0 + i*stride;
+
+        int v[QI8_0];
+        ggml_cuda_qp_unpack(bxi, t, v);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        int * row = x_qs + i*sram_stride;
+        x_df[i*sram_stride                           + t] = bxi->d[t];
+#else
+        int * row = x_qs + i*(2*MMQ_TILE_NE_K + 1);
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + t] = bxi->d[t];
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+#pragma unroll
+        for (int j = 0; j < QI8_0; ++j) {
+            row[QI8_0*t + j] = v[j];
+        }
+    }
+}

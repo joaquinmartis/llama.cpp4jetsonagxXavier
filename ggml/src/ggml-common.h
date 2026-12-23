@@ -114,6 +114,10 @@ typedef sycl::half2 ggml_half2;
 #define QI_TQ2_0 (QK_K / 32)
 #define QR_TQ2_0 1
 
+// a thread uses 32 values, 8 threads per block
+#define QI_QP (QK_K / 4)
+#define QR_QP 1
+
 #define QI_PTQ1_0 (QK_PTQ1_0 / 32)
 #define QR_PTQ1_0 1
 
@@ -309,6 +313,23 @@ typedef struct {
     ggml_half d;
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+// Q6_P, Q5_P: 256 values with a scale for each 32, for GPUs where unpacking the bits of Q6_K takes longer than reading Q8_0.
+// The unpacked values are int8_t with the low 2 or 3 bits 0, so d*v is computed as for Q8_0. All of the parts are aligned.
+// Group t has 32 values. Word j of its words keeps values 4j to 4j + 3 in the high 6 (5) bits of its bytes. The low bits of the
+// bytes hold the other values, see ggml_unpack_q6_p and ggml_unpack_q5_p.
+typedef struct {
+    ggml_half d[QK_K/32];
+    uint32_t  qs[3][QK_K/32][2]; // 6.5 bpw
+} block_q6_p;
+static_assert(sizeof(block_q6_p) == 208, "wrong q6_p block size/padding");
+
+typedef struct {
+    ggml_half d[QK_K/32];
+    uint32_t  qs[2][QK_K/32][2]; // 5.5 bpw
+    uint32_t  qh[QK_K/32];
+} block_q5_p;
+static_assert(sizeof(block_q5_p) == 176, "wrong q5_p block size/padding");
 
 // Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
 #define QK_PTQ1_0 128

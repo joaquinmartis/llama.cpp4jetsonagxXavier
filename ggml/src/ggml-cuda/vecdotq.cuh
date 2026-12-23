@@ -970,6 +970,61 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
     return (float) bq->d * sumf;
 }
 
+#define VDR_QP_Q8_1_MMVQ 8
+#define VDR_QP_Q8_1_MMQ  8
+
+// (a & m) | (b & ~m), one LOP3
+static __device__ __forceinline__ uint32_t ggml_cuda_qp_select(const uint32_t m, const uint32_t a, const uint32_t b) {
+    return (a & m) | (b & ~m);
+}
+
+// the 32 values of group t as int8_t, see ggml_unpack_q6_p: 3 aligned loads
+static __device__ __forceinline__ void ggml_cuda_qp_unpack(const block_q6_p * x, const int t, int * v) {
+    const uint2 a = *(const uint2 *) x->qs[0][t];
+    const uint2 b = *(const uint2 *) x->qs[1][t];
+    const uint2 c = *(const uint2 *) x->qs[2][t];
+    const auto half_group = [](const uint32_t w0, const uint32_t w1, const uint32_t w2, int * v) {
+        v[0] = w0 & 0xFCFCFCFC;
+        v[1] = w1 & 0xFCFCFCFC;
+        v[2] = w2 & 0xFCFCFCFC;
+        v[3] = ggml_cuda_qp_select(0xF0F0F0F0, ggml_cuda_qp_select(0xC0C0C0C0, w0 << 6, w1 << 4), w2 << 2) & 0xFCFCFCFC;
+    };
+    half_group(a.x, b.x, c.x, v);
+    half_group(a.y, b.y, c.y, v + 4);
+}
+
+static __device__ __forceinline__ void ggml_cuda_qp_unpack(const block_q5_p * x, const int t, int * v) {
+    const uint2    a  = *(const uint2 *) x->qs[0][t];
+    const uint2    b  = *(const uint2 *) x->qs[1][t];
+    const uint32_t w4 = x->qh[t];
+    v[0] = a.x & 0xF8F8F8F8;
+    v[1] = a.y & 0xF8F8F8F8;
+    v[2] = b.x & 0xF8F8F8F8;
+    v[3] = b.y & 0xF8F8F8F8;
+    v[4] = w4  & 0xF8F8F8F8;
+    v[5] = ggml_cuda_qp_select(0xE0E0E0E0, a.x << 5, a.y << 2) & 0xF8F8F8F8;
+    v[6] = ggml_cuda_qp_select(0xF0F0F0F0, ggml_cuda_qp_select(0x80808080, a.y << 7, b.x << 4), b.y << 1) & 0xF8F8F8F8;
+    v[7] = ggml_cuda_qp_select(0xC0C0C0C0, b.y << 6, w4 << 3) & 0xF8F8F8F8;
+}
+
+template <typename block_t>
+static __device__ __forceinline__ float vec_dot_qp_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_t    * x = (const block_t *) vbq + kbx;
+    const int          t = iqs/VDR_QP_Q8_1_MMVQ;
+    const block_q8_1 * y = bq8_1 + t;
+
+    int v[VDR_QP_Q8_1_MMVQ];
+    ggml_cuda_qp_unpack(x, t, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < VDR_QP_Q8_1_MMVQ; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(y->qs, i), sumi);
+    }
+    return (float) x->d[t] * __low2float(y->ds) * sumi;
+}
+
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

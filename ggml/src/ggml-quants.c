@@ -2598,6 +2598,145 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
+// ====================== Q6_P and Q5_P: aligned bit planes
+// a byte of a word holds a value in its high bits, 4 values per word are unpacked at once
+
+static inline void qp_put(int8_t * v, uint32_t w) {
+    for (int b = 0; b < 4; b++) {
+        v[b] = (int8_t) (uint8_t) (w >> (8*b));
+    }
+}
+
+static inline uint32_t qp_get(const int8_t * l, int shift) { // the unsigned bits of 4 values, value << shift in each byte
+    uint32_t w = 0;
+    for (int b = 0; b < 4; b++) {
+        w |= (uint32_t) (uint8_t) (l[b]*(1 << shift)) << (8*b);
+    }
+    return w;
+}
+
+void ggml_unpack_q6_p(const block_q6_p * GGML_RESTRICT x, int8_t * GGML_RESTRICT v) {
+    for (int t = 0; t < QK_K/32; t++) {
+        for (int j = 0; j < 2; j++, v += 16) {
+            const uint32_t w0 = x->qs[0][t][j];
+            const uint32_t w1 = x->qs[1][t][j];
+            const uint32_t w2 = x->qs[2][t][j];
+            qp_put(v +  0, w0 & 0xFCFCFCFC);
+            qp_put(v +  4, w1 & 0xFCFCFCFC);
+            qp_put(v +  8, w2 & 0xFCFCFCFC);
+            qp_put(v + 12, ((w0 << 6) & 0xC0C0C0C0) | ((w1 << 4) & 0x30303030) | ((w2 << 2) & 0x0C0C0C0C));
+        }
+    }
+}
+
+void ggml_unpack_q5_p(const block_q5_p * GGML_RESTRICT x, int8_t * GGML_RESTRICT v) {
+    for (int t = 0; t < QK_K/32; t++, v += 32) {
+        const uint32_t w0 = x->qs[0][t][0];
+        const uint32_t w1 = x->qs[0][t][1];
+        const uint32_t w2 = x->qs[1][t][0];
+        const uint32_t w3 = x->qs[1][t][1];
+        const uint32_t w4 = x->qh[t];
+        qp_put(v +  0, w0 & 0xF8F8F8F8);
+        qp_put(v +  4, w1 & 0xF8F8F8F8);
+        qp_put(v +  8, w2 & 0xF8F8F8F8);
+        qp_put(v + 12, w3 & 0xF8F8F8F8);
+        qp_put(v + 16, w4 & 0xF8F8F8F8);
+        qp_put(v + 20, ((w0 << 5) & 0xE0E0E0E0) | ((w1 << 2) & 0x18181818));
+        qp_put(v + 24, ((w1 << 7) & 0x80808080) | ((w2 << 4) & 0x70707070) | ((w3 << 1) & 0x08080808));
+        qp_put(v + 28, ((w3 << 6) & 0xC0C0C0C0) | ((w4 << 3) & 0x38383838));
+    }
+}
+
+// the scale is for the int8_t values
+static ggml_half qp_quantize_group(const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT l, int nbits) {
+    const int nmax  = 1 << (nbits - 1);
+    const int shift = 8 - nbits;
+
+    const float     scale = make_qx_quants(32, nmax, x, l, 1, NULL);
+    const ggml_half d     = GGML_FP32_TO_FP16(scale/(1 << shift));
+    // the values for the rounded scale
+    const float df = GGML_FP16_TO_FP32(d)*(1 << shift);
+    for (int i = 0; i < 32; i++) {
+        l[i] = df != 0.0f ? MAX(-nmax, MIN(nmax - 1, nearest_int(x[i]/df))) : 0;
+    }
+    return d;
+}
+
+void quantize_row_q6_p_ref(const float * GGML_RESTRICT x, block_q6_p * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+
+    for (int64_t i = 0; i < k/QK_K; i++) {
+        for (int t = 0; t < QK_K/32; t++, x += 32) {
+            int8_t l[32];
+            y[i].d[t] = qp_quantize_group(x, l, 6);
+            for (int j = 0; j < 2; j++) {
+                const uint32_t h = qp_get(l + 16*j + 12, 2);
+                y[i].qs[0][t][j] = qp_get(l + 16*j + 0, 2) | ((h >> 6) & 0x03030303);
+                y[i].qs[1][t][j] = qp_get(l + 16*j + 4, 2) | ((h >> 4) & 0x03030303);
+                y[i].qs[2][t][j] = qp_get(l + 16*j + 8, 2) | ((h >> 2) & 0x03030303);
+            }
+        }
+    }
+}
+
+void quantize_row_q5_p_ref(const float * GGML_RESTRICT x, block_q5_p * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+
+    for (int64_t i = 0; i < k/QK_K; i++) {
+        for (int t = 0; t < QK_K/32; t++, x += 32) {
+            int8_t l[32];
+            y[i].d[t] = qp_quantize_group(x, l, 5);
+            const uint32_t h5 = qp_get(l + 20, 3);
+            const uint32_t h6 = qp_get(l + 24, 3);
+            const uint32_t h7 = qp_get(l + 28, 3);
+            y[i].qs[0][t][0] = qp_get(l +  0, 3) | ((h5 >> 5) & 0x07070707);
+            y[i].qs[0][t][1] = qp_get(l +  4, 3) | ((h5 >> 2) & 0x06060606) | ((h6 >> 7) & 0x01010101);
+            y[i].qs[1][t][0] = qp_get(l +  8, 3) | ((h6 >> 4) & 0x07070707);
+            y[i].qs[1][t][1] = qp_get(l + 12, 3) | ((h6 >> 1) & 0x04040404) | ((h7 >> 6) & 0x03030303);
+            y[i].qh[t]       = qp_get(l + 16, 3) | ((h7 >> 3) & 0x07070707);
+        }
+    }
+}
+
+void dequantize_row_q5_p(const block_q5_p * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+
+    int8_t v[QK_K];
+    for (int64_t i = 0; i < k/QK_K; i++, y += QK_K) {
+        ggml_unpack_q5_p(&x[i], v);
+        for (int j = 0; j < QK_K; j++) {
+            y[j] = GGML_FP16_TO_FP32(x[i].d[j/32])*v[j];
+        }
+    }
+}
+
+size_t quantize_q5_p(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q5_P, n_per_row);
+    quantize_row_q5_p_ref(src, dst, nrow*n_per_row);
+    return nrow*row_size;
+}
+
+void dequantize_row_q6_p(const block_q6_p * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+
+    int8_t v[QK_K];
+    for (int64_t i = 0; i < k/QK_K; i++, y += QK_K) {
+        ggml_unpack_q6_p(&x[i], v);
+        for (int j = 0; j < QK_K; j++) {
+            y[j] = GGML_FP16_TO_FP32(x[i].d[j/32])*v[j];
+        }
+    }
+}
+
+size_t quantize_q6_p(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q6_P, n_per_row);
+    quantize_row_q6_p_ref(src, dst, nrow*n_per_row);
+    return nrow*row_size;
+}
+
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5807,6 +5946,28 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        case GGML_TYPE_Q5_P:
+            {
+                const block_q5_p * q = (const block_q5_p *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (int t = 0; t < QK_K/32; ++t) {
+                        if (!validate_fp16(q[i].d[t], i)) {
+                            return false;
+                        }
+                    }
+                }
+            } break;
+        case GGML_TYPE_Q6_P:
+            {
+                const block_q6_p * q = (const block_q6_p *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (int t = 0; t < QK_K/32; ++t) {
+                        if (!validate_fp16(q[i].d[t], i)) {
+                            return false;
+                        }
+                    }
+                }
             } break;
         case GGML_TYPE_PTQ1_0:
             {

@@ -35,7 +35,9 @@ struct llama_model_loader {
 
         ggml_tensor * tensor;
 
-        llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
+        ggml_type type_file; // != tensor->type: load_all_data converts the data, see convert_tensors
+
+        llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor), type_file(tensor->type) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
             if (tensor_idx < 0) {
                 throw std::runtime_error(format("tensor '%s' not found in the model", ggml_get_name(tensor)));
@@ -144,6 +146,10 @@ struct llama_model_loader {
 
     std::string arch_name;
     LLM_KV      llm_kv    = LLM_KV(LLM_ARCH_UNKNOWN);
+
+    // LLAMA_DENSE_TYPE=regex=type;...: load the 2D Q8_0 tensors that match as another type
+    // for each tensor the first regex that matches is used, call it before anything uses the types
+    void convert_tensors();
 
     size_t size_done = 0;
     size_t size_data = 0;
