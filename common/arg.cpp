@@ -4531,7 +4531,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-ngram-copy-steps"}, "MATCH:DRAFT,...",
-        "ngram-copy: length of the draft for the number of tokens that match, by increasing match. up to 7 tokens per draft (default: 8:3,16:7)",
+        "ngram-copy: length of the draft for the number of tokens that match, by increasing match. up to 7 tokens per draft (default: 8:3,16:7)\n"
+        "drafts of more than 3 tokens need MoE kernels that share the experts of a small batch, use 8:3 without them",
         [](common_params & params, const std::string & value) {
             std::vector<std::pair<int32_t, int32_t>> steps;
             for (const auto & str : string_split<std::string>(value, ',')) {
