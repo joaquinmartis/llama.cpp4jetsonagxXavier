@@ -4455,13 +4455,11 @@ public:
     llama_io_write_snapshot(std::vector<uint8_t> & data, std::vector<llama_state_snapshot::entry> & entries) : data(data), entries(entries) {}
 
     void write(const void * src, size_t size) override {
-        check(size);
-        memcpy(data.data() + pos, src, size);
+        data.insert(data.end(), (const uint8_t *) src, (const uint8_t *) src + size);
         pos += size;
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        check(size);
         entries.push_back({tensor, offset, size, pos});
         pos += size;
     }
@@ -4471,12 +4469,6 @@ public:
     }
 
 private:
-    void check(size_t size) const {
-        if (size > data.size() - pos) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-    }
-
     std::vector<uint8_t> & data;
     std::vector<llama_state_snapshot::entry> & entries;
     size_t pos = 0;
@@ -4487,13 +4479,15 @@ public:
     llama_io_read_snapshot(const std::vector<uint8_t> & data) : data(data) {}
 
     void read(void * dst, size_t size) override {
-        check(size);
-        memcpy(dst, data.data() + pos, size);
-        pos += size;
+        if (size > data.size() - pos_data) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        memcpy(dst, data.data() + pos_data, size);
+        pos_data += size;
+        pos      += size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        check(size);
         entries.push_back({tensor, offset, size, pos});
         pos += size;
     }
@@ -4505,14 +4499,9 @@ public:
     std::vector<llama_state_snapshot::entry> entries;
 
 private:
-    void check(size_t size) const {
-        if (size > data.size() - pos) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-    }
-
     const std::vector<uint8_t> & data;
-    size_t pos = 0;
+    size_t pos      = 0;
+    size_t pos_data = 0; // without the tensor data
 };
 
 // copies between the tensors of the memory and the snapshot
@@ -4564,12 +4553,13 @@ uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama
 
     std::vector<llama_state_snapshot::entry> entries;
     try {
-        snapshot.data.resize(state_seq_get_size(seq_id, flags));
+        snapshot.data.clear();
 
         llama_io_write_snapshot io(snapshot.data, entries);
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
         state_seq_write_data(io, seq_id, flags);
+        snapshot.size = io.n_bytes();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -4756,13 +4746,23 @@ size_t llama_context::state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, si
     }
     auto & snapshot = *ptr;
     if (dst == nullptr) {
-        return snapshot.data.size();
+        return snapshot.size;
     }
-    if (size < snapshot.data.size()) {
+    if (size < snapshot.size) {
         return 0;
     }
 
-    memcpy(dst, snapshot.data.data(), snapshot.data.size());
+    // what was written between the tensors
+    {
+        const uint8_t * src = snapshot.data.data();
+        size_t pos = 0;
+        for (const auto & cur : snapshot.entries) {
+            memcpy(dst + pos, src, cur.data_offset - pos);
+            src += cur.data_offset - pos;
+            pos  = cur.data_offset + cur.size;
+        }
+        memcpy(dst + pos, src, snapshot.size - pos);
+    }
 
     state_seq_snapshot_prefetch(id, SIZE_MAX);
 
@@ -4778,7 +4778,7 @@ size_t llama_context::state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, si
         part.host = {};
     }
 
-    return snapshot.data.size();
+    return snapshot.size;
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {

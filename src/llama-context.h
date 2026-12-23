@@ -46,14 +46,15 @@ using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_b
 struct llama_state_snapshot {
     uint64_t id = 0; // 0: empty
 
-    // the state as written by state_seq_get_data(), the tensor data is only filled in by state_seq_snapshot_get_data()
+    // the state as written by state_seq_get_data(), without the tensor data: that is only on the devices
     std::vector<uint8_t> data;
+    size_t               size = 0; // with the tensor data
 
     struct entry {
         ggml_tensor * tensor;
         size_t        offset;
         size_t        size;
-        size_t        data_offset;
+        size_t        data_offset; // in the state with the tensor data
     };
     std::vector<entry> entries;
 
