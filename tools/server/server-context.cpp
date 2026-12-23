@@ -1262,6 +1262,8 @@ private:
     // checkpoints whose state is in a snapshot of ctx_tgt, see materialize_snapshots()
     std::array<std::weak_ptr<common_prompt_checkpoint>, LLAMA_STATE_SNAPSHOT_N_BUF> snapshot_owner;
 
+    bool reserve_released = false;
+
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
 
@@ -3280,9 +3282,30 @@ private:
         return cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     }
 
+    // LLAMA_RESERVE_RELEASE=1: free what is left of GGML_CUDA_RESERVE_MIB once a request was processed, the backends made their allocations by then
+    void release_reserve() {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_RESERVE_RELEASE");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        if (!enabled || reserve_released || sleeping || std::all_of(slots.begin(), slots.end(), [](const auto & slot) { return slot.prompt.n_tokens() == 0; })) {
+            return;
+        }
+        reserve_released = true;
+
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)()) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_cuda_release_reserve");
+            if (fn) {
+                fn();
+            }
+        }
+    }
+
     // called when there was no task for about a second: do the copies that nobody has to wait for
     // returns true if there is more to do. a new task waits until the function returns, so every call is short
     bool on_idle() {
+        release_reserve();
+
         if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || sleeping) {
             return false;
         }

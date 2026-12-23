@@ -258,6 +258,24 @@ struct ggml_cuda_reserve {
     void * ptr[GGML_CUDA_MAX_DEVICES] = {};
 };
 
+static ggml_cuda_reserve & ggml_cuda_get_reserve() {
+    static ggml_cuda_reserve reserve;
+    return reserve;
+}
+
+static void ggml_backend_cuda_release_reserve() {
+    auto & reserve = ggml_cuda_get_reserve();
+    std::lock_guard<std::mutex> lock(reserve.mutex);
+    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
+        if (reserve.ptr[device] != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaFree(reserve.ptr[device]));
+            reserve.ptr[device] = nullptr;
+            GGML_LOG_INFO("%s: reserve on device %d released\n", __func__, device);
+        }
+    }
+}
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     static const size_t reserve_size = []() -> size_t {
         const char * env = getenv("GGML_CUDA_RESERVE_MIB");
@@ -268,7 +286,7 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
         return ggml_cuda_device_malloc_impl(ptr, size, device);
     }
 
-    static ggml_cuda_reserve reserve;
+    auto & reserve = ggml_cuda_get_reserve();
     std::lock_guard<std::mutex> lock(reserve.mutex);
 
     void *& held = reserve.ptr[device];
@@ -4680,6 +4698,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_release_reserve") == 0) {
+        return (void *)ggml_backend_cuda_release_reserve;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
