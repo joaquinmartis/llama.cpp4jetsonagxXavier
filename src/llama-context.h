@@ -587,6 +587,8 @@ private:
     llama_state_snapshot * snapshot_find(uint64_t id);
 
     std::array<llama_state_snapshot, LLAMA_STATE_SNAPSHOT_N_BUF> snapshots;
+    // host memory of replaced snapshots that the devices can still write to, freed by synchronize()
+    std::vector<std::vector<uint8_t>> snapshot_host_old;
     uint64_t             snapshot_id_last = 0;
 
     bool has_evaluated_once = false;

@@ -1231,6 +1231,14 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // the backends of the snapshots are the ones of the scheduler
+    snapshot_host_old.clear();
+    for (auto & snapshot : snapshots) {
+        for (auto & part : snapshot.parts) {
+            part.reading = false;
+        }
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -4544,13 +4552,6 @@ llama_state_snapshot * llama_context::snapshot_find(uint64_t id) {
 uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags) {
     auto & snapshot = snapshots.at(i_buf);
     snapshot.id = 0;
-    for (auto & part : snapshot.parts) {
-        // the parts can be freed below
-        if (part.reading) {
-            ggml_backend_synchronize(part.backend);
-            part.reading = false;
-        }
-    }
 
     // LLAMA_STATE_SNAPSHOT_DISABLE=1: no buffers on the devices, the caller has to copy the state to host memory
     static const bool disable = [] {
@@ -4585,6 +4586,21 @@ uint64_t llama_context::state_seq_snapshot(int i_buf, llama_seq_id seq_id, llama
         same_src = same_src && a.tensor == b.tensor && a.offset == b.offset;
     }
     snapshot.entries = std::move(entries);
+
+    for (auto & part : snapshot.parts) {
+        if (!part.reading) {
+            continue;
+        }
+        if (same_buf) {
+            // the new copy is queued after the read, only the host memory has to stay. inside of a prompt a wait here
+            // would last until the devices finish all the batches before
+            snapshot_host_old.push_back(std::move(part.host));
+        } else {
+            // the buffers are freed below
+            ggml_backend_synchronize(part.backend);
+        }
+        part.reading = false;
+    }
 
     if (!same_buf) {
         // the sizes are always the same, unless the memory has a different number of cells for the sequence

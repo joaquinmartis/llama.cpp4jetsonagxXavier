@@ -3328,9 +3328,20 @@ private:
             return;
         }
 
+        // do not wait for the copy of a checkpoint inside of a turn, it is the first one to erase anyway
+        const int i_buf = snapshot_next_buf();
+        if (snapshot_is_pending(i_buf)) {
+            const auto cur = snapshot_owner[i_buf].lock();
+            if (cur->is_mid) {
+                for (auto & other : slots) {
+                    other.prompt.checkpoints.remove(cur);
+                }
+            }
+        }
+
         const float * logits = can_use_ckpt_logits(slot) ? llama_get_logits_ith(ctx_tgt, tok_idx) : nullptr;
 
-        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, snapshot_next_buf(), logits);
+        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, i_buf, logits);
     }
 
     // the sampling on the device and most drafts need the decode of the last token, for MTP its row is in the state of the checkpoint
