@@ -287,6 +287,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     worker.thread = std::thread([this]() { worker_loop(); });
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
+    bool idle_more = false; // the idle callback has more to do
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
         if (idle_sleep_ms < 0 || n_inflight > 0) {
@@ -351,16 +352,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 break; // process new tasks
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+                bool res = condition_tasks.wait_for(lock, idle_more ? std::chrono::seconds(0) : max_wait_time, [&]{
                     return (!queue_tasks.empty() || !running);
                 });
                 if (res) {
+                    idle_more = false;
                     break; // new task arrived or terminate
                 }
                 // otherwise, loop again to check sleeping condition
                 lock.unlock();
                 if (callback_idle) {
-                    callback_idle();
+                    idle_more = callback_idle();
                 }
             }
         }

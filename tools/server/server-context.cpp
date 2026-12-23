@@ -1904,7 +1904,7 @@ private:
             update_slots();
         });
         queue_tasks.on_idle([this]() {
-            on_idle();
+            return on_idle();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3272,21 +3272,33 @@ private:
     }
 
     // called when there was no task for about a second: do the copies that nobody has to wait for
-    void on_idle() {
+    // returns true if there is more to do. a new task waits until the function returns, so every call is short
+    bool on_idle() {
         if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || sleeping) {
-            return;
+            return false;
         }
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
-                return;
+                return false;
             }
         }
 
-        materialize_snapshots();
+        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            if (!snapshot_is_pending(i)) {
+                continue;
+            }
+            static constexpr size_t max_size = 4*1024*1024;
+            const bool done = llama_state_seq_snapshot_prefetch(ctx_tgt, snapshot_owner[i].lock()->snapshot_id, max_size);
+            llama_synchronize(ctx_tgt);
+            if (done) {
+                materialize_snapshot(i);
+            }
+            return true;
+        }
 
         // checkpoint at the end of the answer, it is used if the next message is edited later
         if (!can_snapshot() || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
-            return;
+            return false;
         }
         for (auto & slot : slots) {
             if (slot.prompt.checkpoints.empty() || slot.prompt.tokens.has_mtmd || slot.prompt.checkpoints.back()->n_tokens >= slot.prompt.n_tokens()) {
@@ -3299,8 +3311,12 @@ private:
                 continue;
             }
 
-            create_checkpoint(slot, slot.prompt.checkpoints.back()->id_task, 0, pos_min, pos_max);
+            // the next calls copy it to host memory
+            create_checkpoint(slot, slot.prompt.checkpoints.back()->id_task, 0, pos_min, pos_max, snapshot_next_buf());
+            return true;
         }
+
+        return false;
     }
 
     // checkpoint of the whole prompt, call it before the first generated token is decoded
