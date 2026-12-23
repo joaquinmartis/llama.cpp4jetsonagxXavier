@@ -26,8 +26,10 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cinttypes>
+#include <climits>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -1213,6 +1215,9 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // checkpoints whose state is in a snapshot of ctx_tgt, see materialize_snapshots()
+    std::array<std::weak_ptr<common_prompt_checkpoint>, LLAMA_STATE_SNAPSHOT_N_BUF> snapshot_owner;
+
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
 
@@ -1246,6 +1251,7 @@ private:
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
+                materialize_snapshots();
                 slot.prompt_save(*prompt_cache);
             }
         }
@@ -1604,6 +1610,7 @@ private:
         slots.clear();
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        reserve_snapshots();
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -1845,6 +1852,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_idle([this]() {
+            on_idle();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -2105,6 +2115,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
+                materialize_snapshots();
                 if (slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
@@ -2124,6 +2135,7 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
+        materialize_snapshots();
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
@@ -2956,6 +2968,9 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
+            if (prompt_cache) {
+                materialize_snapshots();
+            }
             if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                 prompt_cache->update();
             }
@@ -2980,9 +2995,9 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
-        const int id_task = slot.task->id;
-
+    // i_buf: keep the state in this snapshot on the devices until materialize_snapshots(), -1 to copy it to host memory now
+    // logits: (optional) of the last token of the prompt
+    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr) {
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
@@ -3044,7 +3059,19 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (logits != nullptr) {
+            cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
+        }
+        if (i_buf >= 0 && ctx_dft == nullptr) {
+            materialize_snapshot(i_buf);
+            cur.snapshot_id = llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (cur.snapshot_id != 0) {
+                snapshot_owner[i_buf] = ckpt;
+            }
+        }
+        if (cur.snapshot_id == 0) {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3057,8 +3084,148 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    // the state of the checkpoint is only on the devices
+    bool snapshot_is_pending(const int i_buf) const {
+        const auto ckpt = snapshot_owner[i_buf].lock();
+        return ckpt && ckpt->data_tgt.empty();
+    }
+
+    // buffers for the next snapshot: first the ones without a checkpoint, then the ones that were copied, then the oldest one
+    int snapshot_next_buf() const {
+        int res = 0;
+        std::pair<int, uint64_t> best = { INT_MAX, 0 };
+        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            const auto ckpt = snapshot_owner[i].lock();
+            const std::pair<int, uint64_t> cur = { !ckpt ? 0 : !ckpt->data_tgt.empty() ? 1 : 2, ckpt ? ckpt->snapshot_id : 0 };
+            if (cur < best) {
+                best = cur;
+                res  = i;
+            }
+        }
+        return res;
+    }
+
+    // the next snapshot would have to wait for the copy of an older one: copy a small part of it with every generated token
+    void prefetch_snapshot() {
+        const int i_buf = snapshot_next_buf();
+        if (!snapshot_is_pending(i_buf)) {
+            return;
+        }
+        static constexpr size_t max_size = 1024*1024;
+        if (llama_state_seq_snapshot_prefetch(ctx_tgt, snapshot_owner[i_buf].lock()->snapshot_id, max_size)) {
+            materialize_snapshot(i_buf);
+        }
+    }
+
+    // allocate the snapshots at load time: during a prompt the allocation would wait for the devices
+    void reserve_snapshots() {
+        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || ctx_dft != nullptr ||
+                (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+            return;
+        }
+
+        // a state to get the sizes from
+        llama_token token = std::max(llama_vocab_bos(vocab), 0);
+        if (llama_decode(ctx_tgt, llama_batch_get_one(&token, 1)) == 0) {
+            for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+                llama_state_seq_snapshot(ctx_tgt, i, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+        }
+        llama_synchronize(ctx_tgt);
+        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        llama_perf_context_reset(ctx_tgt);
+    }
+
+    // buffers for a checkpoint inside of the prompt, -1 if there are none
+    // the copy of a snapshot to host memory waits for the devices, and they still work on the previous batches. So a prompt has at most one
+    // of these that was not copied: the next one replaces it. The other buffers are for the end of the prompt.
+    int snapshot_buf_mid(server_slot & slot) {
+        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            if (!snapshot_is_pending(i)) {
+                continue;
+            }
+            auto & checkpoints = slot.prompt.checkpoints;
+            const auto it = std::find(checkpoints.begin(), checkpoints.end(), snapshot_owner[i].lock());
+            if (it != checkpoints.end() && (*it)->id_task == slot.task->id) {
+                SLT_TRC(slot, "the checkpoint at n_tokens = %" PRId64 " is replaced by a newer one\n", (*it)->n_tokens);
+                checkpoints.erase(it);
+                return i;
+            }
+        }
+        const int i_buf = snapshot_next_buf();
+        return snapshot_is_pending(i_buf) ? -1 : i_buf;
+    }
+
+    // copies the snapshot of the devices to its checkpoint in host memory, if it still exists
+    void materialize_snapshot(const int i_buf) {
+        const auto ckpt = snapshot_owner[i_buf].lock();
+        if (!ckpt || !ckpt->data_tgt.empty()) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        ckpt->data_tgt.resize(llama_state_seq_snapshot_get_data(ctx_tgt, ckpt->snapshot_id, nullptr, 0));
+        const size_t n = llama_state_seq_snapshot_get_data(ctx_tgt, ckpt->snapshot_id, ckpt->data_tgt.data(), ckpt->data_tgt.size());
+        GGML_ASSERT(n > 0 && n == ckpt->data_tgt.size());
+
+        SRV_TRC("checkpoint at n_tokens = %" PRId64 " copied to host memory in %.1f ms\n", ckpt->n_tokens, (ggml_time_us() - t_start) / 1000.0);
+    }
+
+    void materialize_snapshots() {
+        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            materialize_snapshot(i);
+        }
+    }
+
+    bool load_checkpoint_tgt(server_slot & slot, const common_prompt_checkpoint & cur) {
+        if (cur.snapshot_id != 0) {
+            // still valid after materialize_snapshots(), as long as there is no newer one
+            if (llama_state_seq_snapshot_restore(ctx_tgt, cur.snapshot_id, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                return true;
+            }
+            materialize_snapshots();
+            if (cur.data_tgt.empty()) {
+                return false;
+            }
+        }
+        return cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    }
+
+    // called when there was no task for about a second: do the copies that nobody has to wait for
+    void on_idle() {
+        if (params_base.checkpoint_tail != 0 || params_base.n_ctx_checkpoints <= 0 || sleeping) {
+            return;
+        }
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return;
+            }
+        }
+
+        materialize_snapshots();
+
+        // checkpoint at the end of the answer, it is used if the next message is edited later
+        if (ctx_dft != nullptr || (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+            return;
+        }
+        for (auto & slot : slots) {
+            if (slot.prompt.checkpoints.empty() || slot.prompt.tokens.has_mtmd || slot.prompt.checkpoints.back()->n_tokens >= slot.prompt.n_tokens()) {
+                continue;
+            }
+
+            const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+            const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+            if (pos_min < 0 || pos_max + 1 != slot.prompt.tokens.pos_next()) {
+                continue;
+            }
+
+            create_checkpoint(slot, slot.prompt.checkpoints.back()->id_task, 0, pos_min, pos_max);
+        }
+    }
+
     // checkpoint of the whole prompt, call it before the first generated token is decoded
-    void create_prompt_end_checkpoint(server_slot & slot) {
+    void create_prompt_end_checkpoint(server_slot & slot, const int tok_idx) {
         const bool need_checkpoint =
             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
@@ -3077,7 +3244,21 @@ private:
             return;
         }
 
-        create_checkpoint(slot, 0, pos_min, pos_max);
+        // the same prompt again, its checkpoint is complete
+        if (!slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back()->n_tokens == slot.prompt.n_tokens() && !slot.prompt.checkpoints.back()->logits.empty()) {
+            return;
+        }
+
+        const float * logits = can_use_ckpt_logits(slot) ? llama_get_logits_ith(ctx_tgt, tok_idx) : nullptr;
+
+        create_checkpoint(slot, slot.task->id, 0, pos_min, pos_max, snapshot_next_buf(), logits);
+    }
+
+    // the draft model and the sampling on the device need the decode of the last token
+    bool can_use_ckpt_logits(const server_slot & slot) const {
+        return params_base.checkpoint_tail == 0 && ctx_dft == nullptr && !spec && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+            !slot.task->params.sampling.backend_sampling && !slot.task->is_parent() && !slot.task->is_child() && slot.task->n_tokens_shared == 0 &&
+            lora_all_alora(slot.lora) == false && !slot.need_embd();
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -3559,6 +3740,8 @@ private:
                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
                         break;
                     }
+
+                    materialize_snapshots();
 
                     size_t nwrite_ckpt = 0;
                     if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
@@ -4372,6 +4555,9 @@ private:
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
+                    // checkpoint that already has the logits of this prompt
+                    std::shared_ptr<const common_prompt_checkpoint> ckpt_logits;
+
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
@@ -4607,13 +4793,16 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                // the saved logits are written over the ones of the last decode
+                                const bool use_logits = !has_new_tokens && can_use_ckpt_logits(slot) && llama_get_logits_ith(ctx_tgt, -1) != nullptr;
+
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, use_logits);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    if (!load_checkpoint_tgt(slot, cur) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
@@ -4636,6 +4825,10 @@ private:
 
                                 pos_next = reuse.pos_next;
                                 n_past   = reuse.n_past;
+
+                                if (reuse.has_logits) {
+                                    ckpt_logits = reuse.ckpt;
+                                }
                             }
 
                             {
@@ -4653,7 +4846,7 @@ private:
                         }
 
                         // [TAG_PROMPT_LOGITS]
-                        if (n_past == slot.task->n_tokens() && n_past > 0) {
+                        if (n_past == slot.task->n_tokens() && n_past > 0 && !ckpt_logits) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
@@ -4700,6 +4893,22 @@ private:
 
                     if (p0 == 0) {
                         slot.shares_cells = false;
+                    }
+
+                    if (ckpt_logits) {
+                        float * logits = llama_get_logits_ith(ctx_tgt, -1);
+                        GGML_ASSERT(logits != nullptr && slot.prompt.n_tokens() == slot.task->n_tokens());
+                        memcpy(logits, ckpt_logits->logits.data(), ckpt_logits->logits.size()*sizeof(float));
+
+                        SLT_TRC(slot, "using the logits of the checkpoint at n_tokens = %" PRId64 "\n", ckpt_logits->n_tokens);
+
+                        slot.init_sampler();
+                        slot.stats.n_gen = 0;
+                        slot.state = SLOT_STATE_GENERATING;
+                        n_empty_consecutive = 0;
+
+                        sample_next(slot, -1);
+                        return;
                     }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
@@ -4928,7 +5137,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && checkpoint_tail != 0) {
                             do_checkpoint = false;
                         }
                     }
@@ -4936,9 +5145,14 @@ private:
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
+                    bool is_mid = false;
                     if (checkpoint_short) {
                         const bool is_tail = checkpoint_tail > 0 && slot.task->n_tokens() == n_tokens_start + checkpoint_tail;
-                        do_checkpoint = do_checkpoint && (is_tail || (is_user_start && is_far_from_checkpoint(n_tokens_start)));
+                        // for changes near the end of a long prompt: the start of the last batch with more than 256 tokens after it
+                        // the prompt is not split for it, and the copy is queued on the devices between two batches
+                        const int64_t n_left = slot.task->n_tokens() - n_tokens_start;
+                        is_mid = checkpoint_tail == 0 && !is_user_start && n_left > 256 && n_left <= 256 + n_batch && is_far_from_checkpoint(n_tokens_start);
+                        do_checkpoint = do_checkpoint && (is_tail || is_mid || (is_user_start && is_far_from_checkpoint(n_tokens_start)));
                     }
 
                     // nothing to checkpoint yet
@@ -4953,14 +5167,19 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || is_mid ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
+                    int i_buf = -1;
+                    if (do_checkpoint && checkpoint_tail == 0 && ctx_dft == nullptr) {
+                        i_buf = snapshot_buf_mid(slot);
+                        do_checkpoint = i_buf >= 0;
+                    }
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        create_checkpoint(slot, slot.task->id, n_tokens_cur, pos_min, pos_max, i_buf);
                     }
                 }
 
@@ -5256,7 +5475,71 @@ private:
         return true;
     }
 
+    bool accept_special_token(const server_slot & slot, llama_token token) const {
+        return params_base.special ||
+            slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+    }
+
+    // sample the next token from the output tok_idx of the last decode
+    void sample_next(server_slot & slot, const int tok_idx) {
+        llama_token id;
+        {
+            scoped_timer timer(t_sampl, n_sampl);
+            id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+        }
+
+        slot.i_batch = -1;
+
+        common_sampler_accept(slot.smpl.get(), id, true);
+
+        // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+        const int64_t t_now = ggml_time_us();
+
+        slot.stats.n_gen += 1;
+
+        if (slot.stats.n_gen == 1) {
+            slot.stats.update_prompt_last();
+            slot.t_print_last = t_now;
+            slot.n_gen_last = 0;
+        }
+
+        slot.stats.update_gen_last();
+
+        completion_token_output result;
+        result.tok          = id;
+        result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+        result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+
+        if (slot.task->params.sampling.n_probs > 0) {
+            populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+        }
+
+        if (!process_token(result, slot)) {
+            // release slot because of stop condition
+            slot.print_timings();
+            send_final_response(slot);
+            if (slot.stats.n_gen == 1 && params_base.checkpoint_tail == 0) {
+                create_prompt_end_checkpoint(slot, tok_idx);
+            }
+            slot.release();
+
+            return;
+        }
+
+        // the prompt was not split: its state is still the current one, copy it now that the first token was sent
+        if (slot.stats.n_gen == 1 && params_base.checkpoint_tail == 0) {
+            create_prompt_end_checkpoint(slot, tok_idx);
+        }
+
+        slot.print_timings_tg();
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        // the devices of the first layers and the network are idle while the last device computes the token
+        if (params_base.checkpoint_tail == 0 && n_batch_tokens <= (int32_t) slots.size()) {
+            prefetch_snapshot();
+        }
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5271,11 +5554,6 @@ private:
                 }
             }
         });
-
-        auto accept_special_token = [&](server_slot & slot, llama_token token) {
-            return params_base.special ||
-                slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
-        };
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
@@ -5330,55 +5608,7 @@ private:
             }
 
             // shifted according to the current sub-batch
-            const int tok_idx = slot.i_batch - off;
-
-            llama_token id;
-            {
-                scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
-            }
-
-            slot.i_batch = -1;
-
-            common_sampler_accept(slot.smpl.get(), id, true);
-
-            // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
-            const int64_t t_now = ggml_time_us();
-
-            slot.stats.n_gen += 1;
-
-            if (slot.stats.n_gen == 1) {
-                slot.stats.update_prompt_last();
-                slot.t_print_last = t_now;
-                slot.n_gen_last = 0;
-            }
-
-            slot.stats.update_gen_last();
-
-            completion_token_output result;
-            result.tok          = id;
-            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-            result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
-
-            if (slot.task->params.sampling.n_probs > 0) {
-                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
-            }
-
-            if (!process_token(result, slot)) {
-                // release slot because of stop condition
-                slot.print_timings();
-                send_final_response(slot);
-                slot.release();
-
-                return;
-            }
-
-            // the prompt was not split: its state is still the current one, copy it now that the first token was sent
-            if (slot.stats.n_gen == 1 && params_base.checkpoint_tail == 0) {
-                create_prompt_end_checkpoint(slot);
-            }
-
-            slot.print_timings_tg();
+            sample_next(slot, slot.i_batch - off);
         });
 
         // speculative decoding - main model sample and accept

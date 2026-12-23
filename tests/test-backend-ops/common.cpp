@@ -1500,6 +1500,10 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
         n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
     }
 
+    if (!perf_repeat_op()) {
+        n_runs = 1;
+    }
+
     // duplicate the op
     for (int i = 1; i < n_runs; i++) {
         ggml_graph_add_node(gf, out);

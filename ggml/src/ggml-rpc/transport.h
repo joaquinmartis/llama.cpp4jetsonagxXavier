@@ -10,10 +10,17 @@ typedef std::shared_ptr<socket_t> socket_ptr;
 static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
 static constexpr size_t RPC_CONN_CAPS_SIZE = 24;
 
+struct rpc_send_part {
+    const void * data;
+    size_t       size;
+};
+
 struct socket_t {
     ~socket_t();
 
     bool send_data(const void * data, size_t size);
+    // sends the parts in order, with one system call on TCP if the socket takes them whole
+    bool send_parts(const rpc_send_part * parts, size_t n_parts);
     bool recv_data(void * data, size_t size);
     // Must be called at every message boundary: the RDMA transport coalesces
     // writes into fixed-size frames and posts the trailing partial frame only

@@ -6,4 +6,12 @@
 // src1 is converted to FP16 and not to INT8, so the results differ from those of MMQ. Off by default, see GGML_CUDA_VOLTA_MMQ_FP16.
 bool ggml_cuda_should_use_mmq_fp16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
 
-void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+// src1 is relu(tanh(x*scale)*softcap)^2, computed from x in the pass that converts it to FP16
+struct ggml_cuda_mmq_fp16_act {
+    float scale;
+    float softcap;
+};
+
+// act: (optional) then src1 is the x of the activation
+void ggml_cuda_mul_mat_id_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    const ggml_cuda_mmq_fp16_act * act = nullptr);

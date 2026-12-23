@@ -17,10 +17,20 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool use_logits) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
+
+    if (use_logits && !has_new_tokens) {
+        for (const auto & ckpt : checkpoints) {
+            if (ckpt->n_tokens == n_prefix && ckpt->pos_max + 1 == res.pos_next && !ckpt->logits.empty()) {
+                res.has_logits = true;
+                res.ckpt       = ckpt;
+                return res;
+            }
+        }
+    }
 
     // the first evaluated token attends to the positions > pos_eval - n_swa, so a SWA state
     // starting at pos_eval - n_swa + 1 is enough, while a state without SWA must end before pos_eval

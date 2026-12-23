@@ -84,6 +84,8 @@ enum rpc_cmd {
     RPC_CMD_COMM_FREE,
     RPC_CMD_SUPPORTS_OP_BATCH,
     RPC_CMD_SUPPORTS_OP,
+    RPC_CMD_GET_ALLOC_SIZE_BATCH,
+    RPC_CMD_PAD,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -116,7 +118,9 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
         case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
+        case RPC_CMD_GET_ALLOC_SIZE_BATCH: return "GET_ALLOC_SIZE_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
+        case RPC_CMD_PAD:               return "PAD";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -477,13 +481,8 @@ struct rpc_reader {
 };
 
 static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
-    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
-        return false;
-    }
-    if (!sock->send_data(msg, msg_size)) {
-        return false;
-    }
-    return sock->flush();
+    const rpc_send_part parts[] = { { &msg_size, sizeof(msg_size) }, { msg, msg_size } };
+    return sock->send_parts(parts, 2) && sock->flush();
 }
 
 static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
@@ -533,20 +532,14 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
 // No response
 static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
     uint8_t cmd_byte = cmd;
-    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
-        return false;
-    }
     const size_t request_size = input_size + payload_size;
-    if (!sock->send_data(&request_size, sizeof(request_size))) {
-        return false;
-    }
-    if (!sock->send_data(input, input_size)) {
-        return false;
-    }
-    if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
-        return false;
-    }
-    return sock->flush();
+    const rpc_send_part parts[] = {
+        { &cmd_byte,     sizeof(cmd_byte)     },
+        { &request_size, sizeof(request_size) },
+        { input,         input_size           },
+        { payload,       payload_size         },
+    };
+    return sock->send_parts(parts, 4) && sock->flush();
 }
 
 static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
@@ -555,10 +548,7 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // RPC response: | response_size (8 bytes) | response_data (response_size bytes) |
-static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
-    if (!send_rpc_cmd(sock, cmd, input, input_size)) {
-        return false;
-    }
+static bool recv_rpc_rsp(socket_ptr sock, void * output, size_t output_size) {
     uint64_t out_size;
     if (!sock->recv_data(&out_size, sizeof(out_size))) {
         return false;
@@ -570,6 +560,10 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
         return false;
     }
     return true;
+}
+
+static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, void * output, size_t output_size) {
+    return send_rpc_cmd(sock, cmd, input, input_size) && recv_rpc_rsp(sock, output, output_size);
 }
 
 // RPC client-side implementation
@@ -649,6 +643,11 @@ public:
         return true;
     }
 
+    bool empty() {
+        std::unique_lock<std::mutex> lock(mutex);
+        return queue.empty();
+    }
+
     void interrupt() {
         std::unique_lock<std::mutex> lock(mutex);
         interrupted = true;
@@ -662,6 +661,30 @@ private:
     std::mutex mutex;
     std::condition_variable cvar;
 };
+
+// some network drivers, e.g. USB NCM, hold small packets for more than 1 ms to join them with later ones, and send at once
+// when a block fills. RPC_CMD_PAD follows a message with enough bytes to fill the block that holds the end of the message.
+// the other side reads the message as soon as it arrives, and discards the pad later.
+// request: | response_size (8 bytes) | pad |, response: response_size bytes, without a header
+static size_t rpc_pad_size() {
+    static const size_t size = [] {
+        const char * env = getenv("GGML_RPC_PAD_KIB");
+        return env ? (size_t) std::min(std::max(atoi(env), 0), 1024)*1024 : 0;
+    }();
+    return size;
+}
+
+static bool discard_data(const socket_ptr & sock, size_t size) {
+    uint8_t buf[4096];
+    while (size > 0) {
+        const size_t n = std::min(size, sizeof(buf));
+        if (!sock->recv_data(buf, n)) {
+            return false;
+        }
+        size -= n;
+    }
+    return true;
+}
 
 class rpc_dispatcher {
 public:
@@ -742,6 +765,11 @@ private:
 
     rpc_msg_queue queue;
     socket_ptr    sock;
+
+    // only used by the thread of the dispatcher
+    bool send_pad(bool response);
+    std::vector<uint8_t> pad;
+    size_t               pad_unread = 0; // bytes of the last pad of the server that were not read yet
 
     rpc_dispatcher_flags flags = {};
 
@@ -853,7 +881,14 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
     return true;
 }
 
+bool rpc_dispatcher::send_pad(bool response) {
+    const uint64_t response_size = response ? pad.size() : 0;
+    pad_unread += response_size;
+    return send_rpc_cmd_payload(sock, RPC_CMD_PAD, &response_size, sizeof(response_size), pad.data(), pad.size());
+}
+
 void rpc_dispatcher::work() {
+    pad.resize(rpc_pad_size());
     auto last_cmd = std::chrono::steady_clock::now();
     while (running) {
         rpc_msg_ptr msg_ptr;
@@ -874,10 +909,19 @@ void rpc_dispatcher::work() {
             const bool trace = rpc_log_debug_level() >= 3;
             const auto t0 = std::chrono::steady_clock::now();
             if (msg_ptr->output) {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
+                // the pad of the previous response comes before this response
+                const size_t unread = pad_unread;
+                pad_unread = 0;
+                status = status && (pad.empty() || send_pad(true));
+                status = status && discard_data(sock, unread) && recv_rpc_rsp(sock, msg_ptr->output, msg_ptr->output_size);
                 RPC_STATUS_ASSERT(status);
             } else {
                 bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                const bool graph = msg_ptr->cmd == RPC_CMD_GRAPH_COMPUTE || msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE;
+                if (status && graph && !pad.empty() && queue.empty()) {
+                    status = send_pad(false);
+                }
                 RPC_STATUS_ASSERT(status);
             }
             if (trace) {
@@ -1204,8 +1248,8 @@ static size_t ggml_backend_rpc_get_max_size(ggml_backend_buffer_type_t buft) {
     return buft_ctx->max_size;
 }
 
-static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    // should we query the remote server for the actual size
+// should we query the remote server for the actual size
+static bool rpc_need_alloc_size(const ggml_tensor * tensor) {
     bool rpc_get = false;
 
     // See comments in init_tensor.
@@ -1216,7 +1260,11 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
     // ref: https://github.com/ggml-org/llama.cpp/pull/15966
     rpc_get |= ggml_op_alloc_size_may_expand(tensor->op);
 
-    if (rpc_get) {
+    return rpc_get;
+}
+
+static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    if (rpc_need_alloc_size(tensor)) {
         ggml_backend_rpc_buffer_type_context * buft_ctx = (ggml_backend_rpc_buffer_type_context *)buft->context;
 
         // the reported size must never be below ggml_nbytes: rpc_tensor stores nb[] as uint32_t,
@@ -1643,6 +1691,8 @@ public:
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
+        const char * env = getenv("GGML_RPC_ASYNC_SET");
+        async_set = this->backends.size() == 1 && env != nullptr && atoi(env) != 0;
         ggml_init_params params {
             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
             /*.mem_buffer =*/ NULL,
@@ -1674,7 +1724,7 @@ public:
     bool comm_free(const rpc_msg_comm_free_req & request);
     bool init_tensor(const rpc_msg_init_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
-    bool supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response);
+    bool ops_batch(rpc_cmd cmd, const std::vector<uint8_t> & input, std::vector<uint64_t> & response);
     bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
 
@@ -1695,6 +1745,7 @@ private:
         return buffers.find(buffer) != buffers.end() ? buffer : nullptr;
     }
     void sync_all_backends();
+    bool set_tensor_async(socket_ptr sock, ggml_tensor * tensor, uint64_t offset, size_t size, bool & queued);
     void comm_free_device(uint32_t dev_id);
     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
@@ -1736,6 +1787,21 @@ private:
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
+
+    // host memory of the SET_TENSOR data that is uploaded in order with the graphs, instead of waiting for them
+    struct upload_slot {
+        ggml_backend_buffer_ptr buffer;
+        ggml_backend_event_ptr  event;
+        bool                    in_use = false;
+    };
+    static constexpr size_t UPLOAD_SMALL_SIZE = 64*1024;
+    static constexpr size_t UPLOAD_MAX_SIZE   = 16*1024*1024;
+    std::array<upload_slot, 16> uploads_small;
+    std::array<upload_slot, 2>  uploads_large;
+    size_t next_small = 0;
+    size_t next_large = 0;
+    bool   async_set  = false;
+    upload_slot * get_upload_slot(size_t size);
     ggml_context_ptr req_ctx;
 };
 
@@ -1835,7 +1901,8 @@ bool rpc_server::deserialize_tensors(struct ggml_context * ctx, const rpc_tensor
     return true;
 }
 
-bool rpc_server::supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response) {
+// cmd: RPC_CMD_SUPPORTS_OP_BATCH or RPC_CMD_GET_ALLOC_SIZE_BATCH, one value per node
+bool rpc_server::ops_batch(rpc_cmd cmd, const std::vector<uint8_t> & input, std::vector<uint64_t> & response) {
     // the request has the same format as GRAPH_COMPUTE, see serialize_graph
     rpc_reader reader(input);
     rpc_msg_graph_compute_req request;
@@ -1884,7 +1951,12 @@ bool rpc_server::supports_op_batch(const std::vector<uint8_t> & input, std::vect
             return false;
         }
         const ggml_tensor * node = created[it->second];
-        response[i] = !rpc_op_has_client_pointers(node) && ggml_backend_dev_supports_op(dev, node);
+        if (cmd == RPC_CMD_GET_ALLOC_SIZE_BATCH) {
+            // the same as get_alloc_size
+            response[i] = ggml_backend_buft_get_alloc_size(node->buffer ? node->buffer->buft : ggml_backend_get_default_buffer_type(backends[device]), node);
+        } else {
+            response[i] = !rpc_op_has_client_pointers(node) && ggml_backend_dev_supports_op(dev, node);
+        }
     }
     return true;
 }
@@ -2119,8 +2191,51 @@ ggml_tensor * rpc_server::deserialize_op(struct ggml_context * ctx, const rpc_te
     return result;
 }
 
+// the next slot of the ring, after its previous upload completed. nullptr if the device has no host memory or events
+rpc_server::upload_slot * rpc_server::get_upload_slot(size_t size) {
+    const bool small = size <= UPLOAD_SMALL_SIZE;
+    upload_slot & slot = small ? uploads_small[next_small++ % uploads_small.size()] : uploads_large[next_large++ % uploads_large.size()];
+    if (slot.in_use) {
+        ggml_backend_event_synchronize(slot.event.get());
+        slot.in_use = false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends[0]);
+    if (!slot.event) {
+        slot.event.reset(ggml_backend_event_new(dev));
+    }
+    if (!slot.buffer || ggml_backend_buffer_get_size(slot.buffer.get()) < size) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        slot.buffer.reset();
+        slot.buffer.reset(buft ? ggml_backend_buft_alloc_buffer(buft, small ? UPLOAD_SMALL_SIZE : size) : nullptr);
+    }
+    if (!slot.event || !slot.buffer) {
+        LOG_WARN("[%s] no host buffer or event, tensors are uploaded synchronously\n", __func__);
+        async_set = false;
+        return nullptr;
+    }
+    return &slot;
+}
+
+// receives the data while the backend computes and uploads it in the stream of the graphs, so the graphs queued before
+// still read the old data and the ones after it read the new data
+bool rpc_server::set_tensor_async(socket_ptr sock, ggml_tensor * tensor, uint64_t offset, size_t size, bool & queued) {
+    queued = false;
+    upload_slot * slot = get_upload_slot(size);
+    if (slot == nullptr) {
+        return true;
+    }
+    void * data = ggml_backend_buffer_get_base(slot->buffer.get());
+    if (!sock->recv_data(data, size)) {
+        return false;
+    }
+    ggml_backend_tensor_set_async(backends[0], tensor, data, offset, size);
+    ggml_backend_event_record(slot->event.get(), backends[0]);
+    slot->in_use = true;
+    queued = true;
+    return true;
+}
+
 bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
-    sync_all_backends();
     // | rpc_msg_set_tensor_req | data (size bytes) |
     rpc_msg_set_tensor_req request;
     if (input_size < sizeof(request) || !sock->recv_data(&request, sizeof(request))) {
@@ -2137,6 +2252,18 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
             rpc_log_format_size(size).c_str());
+
+    // only the data of the compute buffers, the weights are loaded before any graph
+    if (async_set && !stored_graphs[0].empty() && size > 0 && size <= UPLOAD_MAX_SIZE && !(cache_dir && cache_flag)) {
+        bool queued;
+        if (!set_tensor_async(sock, tensor, offset, size, queued)) {
+            return false;
+        }
+        if (queued) {
+            return true;
+        }
+    }
+    sync_all_backends();
 
     if (cache_dir && cache_flag) {
         // the whole data is needed to compute the hash
@@ -2366,6 +2493,13 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     ggml_context * ctx = ctx_ptr.get();
     struct ggml_cgraph * graph = ggml_new_graph_custom(ctx, n_nodes, false);
     graph->n_nodes = n_nodes;
+    // a stored graph never changes, so the backend can recognize it without comparing its nodes
+    // the uid of the client is not used: another client can send a different graph with the same one
+    static const bool set_uid = [] {
+        const char * env = getenv("GGML_RPC_GRAPH_UID");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    graph->uid = uid != 0 && set_uid ? ggml_graph_next_uid() : 0;
 
     // the compute itself is asynchronous, so building the graph is the only server-side cost
     // observable here - the round trip is timed on the client
@@ -2851,6 +2985,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
     sock->update_caps(req.conn_caps);
     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
     std::vector<uint8_t> input;
+    std::vector<uint8_t> pad;
     while (true) {
         if (!sock->recv_data(&cmd, 1)) {
             break;
@@ -2877,9 +3012,23 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 case RPC_CMD_SET_TENSOR_2D:     ok = recv_msg(sock, input) && server.set_tensor_2d(input); break;
                 case RPC_CMD_GRAPH_COMPUTE:     ok = recv_msg(sock, input) && server.graph_compute(input); break;
-                case RPC_CMD_SUPPORTS_OP_BATCH: {
-                    std::vector<uint8_t> response;
-                    ok = recv_msg(sock, input) && server.supports_op_batch(input, response) && send_msg(sock, response.data(), response.size());
+                case RPC_CMD_SUPPORTS_OP_BATCH:
+                case RPC_CMD_GET_ALLOC_SIZE_BATCH: {
+                    std::vector<uint64_t> response;
+                    ok = recv_msg(sock, input) && server.ops_batch((rpc_cmd) cmd, input, response) && send_msg(sock, response.data(), response.size()*sizeof(uint64_t));
+                    break;
+                }
+                case RPC_CMD_PAD: {
+                    // the response goes first, right after the response of the previous command
+                    uint64_t input_size;
+                    uint64_t response_size;
+                    ok = sock->recv_data(&input_size, sizeof(input_size)) && input_size >= sizeof(response_size) &&
+                         sock->recv_data(&response_size, sizeof(response_size)) && response_size <= 1024*1024;
+                    if (ok && response_size > 0) {
+                        pad.resize(response_size);
+                        ok = sock->send_data(pad.data(), pad.size()) && sock->flush();
+                    }
+                    ok = ok && discard_data(sock, input_size - sizeof(response_size));
                     break;
                 }
                 case RPC_CMD_ALLOC_BUFFER:      ok = rpc_serve<RPC_CMD_ALLOC_BUFFER>     (sock, server, &rpc_server::alloc_buffer);      break;
@@ -3044,34 +3193,76 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
     GGML_UNUSED(dev);
 }
 
-// ask the server about the whole graph in a single round trip, unless every node already has an answer
-static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
-    ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
-    auto dispatcher = get_dispatcher(ctx->endpoint);
-    if (dispatcher == nullptr) {
-        return;
-    }
+// Serializes ops with their direct sources, in the format of serialize_graph and with the data of serialize_op: the sources of a source
+// that is not in the list are left out. ops has the order of the graph, an op that is already there as a source is removed.
+static rpc_writer serialize_ops(uint32_t device, std::vector<const ggml_tensor *> & ops, const rpc_dispatcher * dispatcher) {
+    std::vector<uint64_t>   ids;
+    std::vector<rpc_tensor> tensors;
+    std::unordered_set<const ggml_tensor *> visited;
 
-    std::vector<uint64_t> keys(graph->n_nodes);
-    bool all_cached = true;
+    const auto add_source = [&](const ggml_tensor * tensor) {
+        if (tensor != nullptr && visited.insert(tensor).second) {
+            tensors.push_back(serialize_tensor(tensor, dispatcher));
+            memset(tensors.back().src, 0, sizeof(tensors.back().src));
+        }
+    };
+
+    ops.erase(std::remove_if(ops.begin(), ops.end(), [&](const ggml_tensor * op) {
+        if (visited.count(op) > 0) {
+            return true;
+        }
+        for (const ggml_tensor * src : op->src) {
+            if (src != nullptr && src != op) {
+                add_source(src->view_src);
+                add_source(src);
+            }
+        }
+        add_source(op->view_src);
+        visited.insert(op);
+        tensors.push_back(serialize_tensor(op, dispatcher));
+        ids.push_back(tensors.back().id);
+        return false;
+    }), ops.end());
+
+    const uint32_t n_nodes   = ids.size();
+    const uint32_t n_tensors = tensors.size();
+    rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
+    writer.write(rpc_msg_graph_compute_req{ device, /*.uid =*/ 0, n_nodes });
+    writer.write_bytes(ids.data(), n_nodes*sizeof(uint64_t));
+    writer.write(n_tensors);
+    writer.write_bytes(tensors.data(), n_tensors*sizeof(rpc_tensor));
+    return writer;
+}
+
+// asks the server about all ops of the graph without an answer in one round trip
+template <typename T, typename F>
+static void rpc_prefetch(rpc_dispatcher & dispatcher, uint32_t device, rpc_cmd cmd, const ggml_cgraph * graph,
+        std::mutex & mutex, std::unordered_map<uint64_t, T> & cache, F && filter) {
+    std::vector<const ggml_tensor *> ops;
     {
-        std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+        std::unordered_set<uint64_t> missing;
+        std::lock_guard<std::mutex> lock(mutex);
         for (int i = 0; i < graph->n_nodes; i++) {
-            keys[i] = op_layout_key(graph->nodes[i]);
-            all_cached = all_cached && ctx->supports_op_cache.count(keys[i]) > 0;
+            const ggml_tensor * op = graph->nodes[i];
+            if (filter(op)) {
+                const uint64_t key = op_layout_key(op);
+                if (cache.count(key) == 0 && missing.insert(key).second) {
+                    ops.push_back(op);
+                }
+            }
         }
     }
-    if (all_cached) {
+    if (ops.empty()) {
         return;
     }
 
-    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
-    std::vector<uint8_t> response(graph->n_nodes);
-    dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
+    rpc_writer writer = serialize_ops(device, ops, &dispatcher);
+    std::vector<uint64_t> response(ops.size());
+    dispatcher.send(cmd, writer.data(), writer.size(), nullptr, 0, response.data(), response.size()*sizeof(uint64_t));
 
-    std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
-    for (int i = 0; i < graph->n_nodes; i++) {
-        ctx->supports_op_cache[keys[i]] = response[i] != 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (size_t i = 0; i < ops.size(); i++) {
+        cache[op_layout_key(ops[i])] = response[i];
     }
 }
 
@@ -3106,7 +3297,27 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
 
 // called once per graph before scheduling; fetch everything we will need from the server
 static void ggml_backend_rpc_device_graph_preprocess(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
-    ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
+    ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
+    auto dispatcher = get_dispatcher(ctx->endpoint);
+    if (dispatcher == nullptr) {
+        return;
+    }
+
+    // GGML_RPC_PREFETCH=0: one round trip per op, to compare
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_RPC_PREFETCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+
+    rpc_prefetch(*dispatcher, ctx->device, RPC_CMD_SUPPORTS_OP_BATCH, graph, ctx->supports_op_mutex, ctx->supports_op_cache,
+        [](const ggml_tensor * op) { return !rpc_op_has_client_pointers(op); });
+
+    auto * buft_ctx = (ggml_backend_rpc_buffer_type_context *) ggml_backend_dev_buffer_type(dev)->context;
+    rpc_prefetch(*dispatcher, ctx->device, RPC_CMD_GET_ALLOC_SIZE_BATCH, graph, buft_ctx->alloc_size_mutex, buft_ctx->alloc_size_cache,
+        rpc_need_alloc_size);
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
