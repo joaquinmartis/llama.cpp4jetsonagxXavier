@@ -3064,7 +3064,22 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
         ggml_set_input(inp->h_rows);
         ggml_set_name(inp->h_rows, "mtp_h_rows");
 
-        return ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+        ggml_tensor * h = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+        ggml_set_name(h, "mtp_h");
+
+        // take the rows on the device that has the buffer: when the MTP layer is on another one, the scheduler would copy all the rows
+        // of the buffer for every batch, instead of the ones of the batch
+        for (int i = 0; sched != nullptr && i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            if (ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(h_nextn_src->buffer)) && ggml_backend_supports_op(backend, h)) {
+                ggml_backend_sched_set_tensor_backend(sched, h, backend);
+                break;
+            }
+        }
+        // first in the graph, to not split the nodes of the layer
+        ggml_build_forward_expand(gf, h);
+
+        return h;
     }
 
     ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_state, n_tokens);

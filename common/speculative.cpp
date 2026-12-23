@@ -2060,6 +2060,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<prompt_token> late;      // tokens to evaluate
     std::vector<float>        prompt_h0; // h row of the position before the first token
     int32_t                   n_rows_extra = 0;
+    // LLAMA_MTP_PROMPT_STEP=N: evaluate N tokens before each token of the target, without drafts until all are done. 0: all of them at once
+    int32_t                   prompt_step  = 0;
     int32_t                   row0         = 0; // device row of the first token of the next target batch
 
     struct state_request {
@@ -2098,19 +2100,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    bool flush_prompt() {
+    // evaluates the first n_eval tokens
+    bool flush_prompt(size_t n_eval = SIZE_MAX) {
         auto * ctx_tgt = params.ctx_tgt;
         auto * ctx_dft = params.ctx_dft;
 
         int32_t rc = 0;
-        if (!late.empty()) {
+        n_eval = std::min(n_eval, late.size());
+        if (n_eval > 0) {
             const int32_t row_h0 = n_batch_tgt;
             llama_set_embeddings_nextn_rows(ctx_tgt, row_h0, 1, prompt_h0.data());
 
             const size_t n_batch_dft = llama_n_batch(ctx_dft);
             size_t i_req = 0;
-            for (size_t i = 0; i < late.size() && rc == 0;) {
-                size_t n = std::min(n_batch_dft, late.size() - i);
+            for (size_t i = 0; i < n_eval && rc == 0;) {
+                size_t n = std::min(n_batch_dft, n_eval - i);
                 // a state is taken when the memory has exactly its tokens
                 if (i_req < state_requests.size() && state_requests[i_req].pos > late[i].pos) {
                     n = std::min(n, (size_t) (state_requests[i_req].pos - late[i].pos));
@@ -2129,11 +2133,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
             batch.clear();
-            llama_get_embeddings_nextn_rows(ctx_tgt, late.back().row, 1, pending_h[0].data());
+            llama_get_embeddings_nextn_rows(ctx_tgt, late[n_eval - 1].row, 1, pending_h[0].data());
             last.id = LLAMA_TOKEN_NULL;
             if (rc != 0) {
                 SPC_ERR("llama_process(ctx_dft) of the prompt failed rc=%d\n", (int) rc);
             }
+        }
+        if (rc == 0 && n_eval < late.size()) {
+            const llama_pos pos_next = late[n_eval].pos;
+            late.erase(late.begin(), late.begin() + n_eval);
+            state_requests.erase(std::remove_if(state_requests.begin(), state_requests.end(),
+                    [&](const state_request & r) { return r.pos <= pos_next; }), state_requests.end());
+            prompt_h0 = pending_h[0];
+            return true;
         }
         late.clear();
         state_requests.clear();
@@ -2304,6 +2316,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!is_mem_shared && !chain_heads) {
             if (const char * env = getenv("LLAMA_MTP_PROMPT_ROWS"); env && n_seq == 1) {
                 n_rows_extra = std::max(atoi(env), 0);
+                const char * env_step = getenv("LLAMA_MTP_PROMPT_STEP");
+                prompt_step = env_step ? std::max(atoi(env_step), 0) : 0;
                 llama_set_embeddings_nextn_dev_extra(ctx_tgt, n_rows_extra);
             }
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2567,7 +2581,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         if (!late.empty()) {
             prompt_trim(dparams[0].pos0);
-            if (!flush_prompt()) {
+            const bool part = prompt_step > 0 && late.size() > (size_t) prompt_step;
+            if (!flush_prompt(part ? prompt_step : SIZE_MAX) || part) {
                 return;
             }
         }
