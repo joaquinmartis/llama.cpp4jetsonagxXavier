@@ -135,8 +135,15 @@ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 // Maximum number of graphs cached per device; client and server must use the same value
 // so that both sides erase the same graph at the same point in the message stream
 // A scheduler gives new uids to its splits for each new graph, so only the splits of the last graph of every context are used again.
-// A graph of a few thousand tensors takes about 1 MiB on the server
-const size_t GRAPH_CACHE_MAX = 32;
+// A graph of a few thousand tensors takes 1 to 2 MiB on the server
+// GGML_RPC_GRAPH_CACHE=N changes it, it must be set to the same number in the client and in the server
+static size_t rpc_graph_cache_max() {
+    static const size_t n = [] {
+        const char * env = getenv("GGML_RPC_GRAPH_CACHE");
+        return env != nullptr ? (size_t) std::min(std::max(atoi(env), 2), 1024) : 32;
+    }();
+    return n;
+}
 
 // graphs by uid, the least recently used one is erased when there is no room
 template <typename T>
@@ -153,7 +160,7 @@ struct rpc_graph_cache {
 
     // the uid must not be cached. the value can be the one of the graph that was erased, to use its memory again
     T & add(uint64_t uid) {
-        if (entries.size() >= GRAPH_CACHE_MAX) {
+        if (entries.size() >= rpc_graph_cache_max()) {
             index.erase(entries.back().first);
             entries.splice(entries.begin(), entries, std::prev(entries.end()));
             entries.front().first = uid;
@@ -2825,7 +2832,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const rpc_tensor * tensors = (const rpc_tensor *) tensor_data;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
-    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
+    // graphs with uid == 0 are not cached, see rpc_graph_cache_max for the eviction policy
     if (uid != 0 && stored_graphs[device].find(uid) != nullptr) {
         LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " is already stored\n", __func__, device, uid);
         return false;
