@@ -1,6 +1,7 @@
 #include "mm-small-k.cuh"
 #include "convert.cuh"
 
+#include <algorithm>
 #include <cstdlib>
 
 // one thread per column n of dst: dst[n, m] = sum_k x[m, k] * y[n, k]
@@ -99,5 +100,92 @@ void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tenso
             break;
         default:
             GGML_ABORT("fatal error");
+    }
+}
+
+static constexpr int HC_STEP_STREAMS = 3;
+
+// thread t computes the elements t, t + (number of threads), ...
+template <typename T_mix, int n_read>
+static __global__ void hc_step(
+        const float * __restrict__ streams, const T_mix * __restrict__ mix, const float * __restrict__ write, const float * __restrict__ update,
+        const float * __restrict__ read0, const float * __restrict__ read1, float * __restrict__ dst, const int64_t n) {
+    constexpr int S = HC_STEP_STREAMS;
+
+    float wm[S][S];
+    float ww[S];
+    float wr[2][S];
+#pragma unroll
+    for (int k = 0; k < S; ++k) {
+#pragma unroll
+        for (int m = 0; m < S; ++m) {
+            wm[m][k] = ggml_cuda_cast<float>(mix[m*S + k]);
+        }
+        ww[k]    = write[k];
+        wr[0][k] = n_read > 0 ? read0[k] : 0.0f;
+        wr[1][k] = n_read > 1 ? read1[k] : 0.0f;
+    }
+
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        float x[S];
+#pragma unroll
+        for (int k = 0; k < S; ++k) {
+            x[k] = streams[i*S + k];
+        }
+        const float u = update[i];
+
+        float y[S];
+#pragma unroll
+        for (int m = 0; m < S; ++m) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < S; ++k) {
+                acc += wm[m][k] * x[k];
+            }
+            // the product was rounded in its own tensor, so it must not be fused with the sum
+            y[m] = __fadd_rn(acc, __fmul_rn(ww[m], u));
+            dst[i*S + m] = y[m];
+        }
+#pragma unroll
+        for (int r = 0; r < n_read; ++r) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < S; ++k) {
+                acc += wr[r][k] * y[k];
+            }
+            dst[(S + r)*n + i] = acc;
+        }
+    }
+}
+
+bool ggml_cuda_supports_hc_step(const ggml_tensor * op) {
+    return op->src[0]->ne[0] == HC_STEP_STREAMS;
+}
+
+template <typename T_mix>
+static void hc_step_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t n      = dst->src[0]->ne[1];
+    const int     n_read = (dst->src[4] != nullptr) + (dst->src[5] != nullptr);
+
+    constexpr int block_size = 256;
+    // enough blocks to fill the GPU, the weights are read once per thread
+    const int64_t max_blocks = 64*ggml_cuda_info().devices[ctx.device].nsm;
+    const dim3 grid(std::min<int64_t>((n + block_size - 1)/block_size, max_blocks));
+
+    const auto kernel = n_read == 0 ? hc_step<T_mix, 0> : n_read == 1 ? hc_step<T_mix, 1> : hc_step<T_mix, 2>;
+    kernel<<<grid, block_size, 0, ctx.stream()>>>((const float *) dst->src[0]->data, (const T_mix *) dst->src[1]->data,
+        (const float *) dst->src[2]->data, (const float *) dst->src[3]->data, n_read > 0 ? (const float *) dst->src[4]->data : nullptr,
+        n_read > 1 ? (const float *) dst->src[5]->data : nullptr, (float *) dst->data, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_op_hc_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->ne[1] == 0) {
+        return;
+    }
+    if (dst->src[1]->type == GGML_TYPE_BF16) {
+        hc_step_cuda<nv_bfloat16>(ctx, dst);
+    } else {
+        hc_step_cuda<float>(ctx, dst);
     }
 }
