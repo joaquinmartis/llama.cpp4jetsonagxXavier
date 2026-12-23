@@ -2906,7 +2906,7 @@ size_t common_prompt_checkpoint::size() const {
 }
 
 bool common_prompt_checkpoint::empty() const {
-    return data_tgt.empty();
+    return data_tgt.empty() && snapshot_id == 0;
 }
 
 void common_prompt_checkpoint::clear() {

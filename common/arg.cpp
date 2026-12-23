@@ -4530,6 +4530,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
+        {"--spec-ngram-copy-steps"}, "MATCH:DRAFT,...",
+        "ngram-copy: length of the draft for the number of tokens that match, by increasing match. up to 7 tokens per draft (default: 8:3,16:7)",
+        [](common_params & params, const std::string & value) {
+            std::vector<std::pair<int32_t, int32_t>> steps;
+            for (const auto & str : string_split<std::string>(value, ',')) {
+                int n_match = 0;
+                int n_draft = 0;
+                char extra;
+                if (sscanf(str.c_str(), "%d:%d%c", &n_match, &n_draft, &extra) != 2 || n_match < 2 || n_match > 64 || n_draft < 1 || n_draft > 7 ||
+                        (!steps.empty() && n_match <= steps.back().first)) {
+                    throw std::invalid_argument("ngram-copy steps must be MATCH:DRAFT with 2 to 64 and 1 to 7 tokens, by increasing match");
+                }
+                steps.emplace_back(n_match, n_draft);
+            }
+            params.speculative.ngram_copy.steps = std::move(steps);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-copy-max-loss"}, "P",
+        string_format("ngram-copy: time that rejected drafts can cost, relative to the generation without drafts (default: %.2f, < 0 = no limit)", (double) params.speculative.ngram_copy.max_loss),
+        [](common_params & params, const std::string & value) {
+            params.speculative.ngram_copy.max_loss = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
         {"--spec-ngram-simple-size-n"}, "N",
         string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
         [](common_params & params, int value) {

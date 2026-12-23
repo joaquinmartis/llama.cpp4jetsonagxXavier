@@ -191,6 +191,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+    COMMON_SPECULATIVE_TYPE_NGRAM_COPY,     // self-speculative decoding that follows the longest repetition, with a bounded loss
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
@@ -395,6 +396,22 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+struct common_params_speculative_ngram_copy {
+    // {tokens that must match, tokens to draft}, by increasing match
+    // a batch of more than 8 tokens can need other kernels and much more memory for the outputs, so the drafts have up to 7 tokens
+    std::vector<std::pair<int32_t, int32_t>> steps = { { 8, 3 }, { 16, 7 } };
+
+    float max_loss = 0.01f; // time that rejected drafts can cost, relative to the generation without drafts. < 0 = no limit
+
+    int32_t n_max() const {
+        int32_t res = 0;
+        for (const auto & step : steps) {
+            res = std::max(res, step.second);
+        }
+        return res;
+    }
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
@@ -414,6 +431,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
 
+    common_params_speculative_ngram_copy  ngram_copy;
     common_params_speculative_ngram_cache ngram_cache;
 
     bool has_dft() const {

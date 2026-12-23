@@ -3166,7 +3166,17 @@ private:
             return true;
         }
         const auto & types = params_base.speculative.types;
-        return std::all_of(types.begin(), types.end(), [](auto t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
+        return std::all_of(types.begin(), types.end(), [](auto t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || is_ngram(t); });
+    }
+
+    static bool is_ngram(common_speculative_type type) {
+        return type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+    }
+
+    // snapshot for the state before the draft of a slot, after the ones of the context checkpoints. -1 if there is none
+    int snapshot_buf_draft(const int id_slot) const {
+        const int i_buf = params_base.checkpoint_buffers + id_slot;
+        return can_snapshot() && i_buf < LLAMA_STATE_SNAPSHOT_N_BUF ? i_buf : -1;
     }
 
     // the state of the checkpoint is only on the devices
@@ -3219,6 +3229,15 @@ private:
         if (llama_decode(ctx_tgt, llama_batch_get_one(&token, 1)) == 0) {
             for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
                 llama_state_seq_snapshot(ctx_tgt, i, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+            const auto & types = params_base.speculative.types;
+            if (std::any_of(types.begin(), types.end(), is_ngram)) {
+                for (int i = 0; i < params_base.n_parallel; ++i) {
+                    const int i_buf = snapshot_buf_draft(i);
+                    if (i_buf >= 0) {
+                        llama_state_seq_snapshot(ctx_tgt, i_buf, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    }
+                }
             }
         }
         llama_synchronize(ctx_tgt);
@@ -3394,7 +3413,7 @@ private:
 
     // the sampling on the device and most drafts need the decode of the last token, for MTP its row is in the state of the checkpoint
     bool can_use_ckpt_logits(const server_slot & slot) const {
-        return params_base.checkpoint_tail == 0 && (spec ? ctx_dft != nullptr && can_snapshot() : ctx_dft == nullptr) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+        return params_base.checkpoint_tail == 0 && (spec ? can_snapshot() : ctx_dft == nullptr) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
             !slot.task->params.sampling.backend_sampling && !slot.task->is_parent() && !slot.task->is_child() && slot.task->n_tokens_shared == 0 &&
             lora_all_alora(slot.lora) == false && !slot.need_embd();
     }
@@ -4664,7 +4683,12 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const int i_buf = snapshot_buf_draft(slot.id);
+                    ckpt.data_tgt.clear();
+                    ckpt.snapshot_id = i_buf >= 0 ? llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+                    if (ckpt.snapshot_id == 0) {
+                        ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -5891,6 +5915,7 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        common_speculative_rollback(spec.get(), slot.id, accepted.size() - 1);
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -5898,7 +5923,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        GGML_ASSERT(load_checkpoint_tgt(slot, ckpt));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
