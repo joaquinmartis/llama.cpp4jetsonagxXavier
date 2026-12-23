@@ -8,7 +8,7 @@ Las dos placas deben usar binarios de este mismo commit. El protocolo RPC es el 
 
 Agregar estas opciones a las habituales de CUDA, sm_72 y RPC. Dejan fuera los kernels que este modelo no usa y ahorran alrededor de 115 MiB por placa, sin costo de velocidad:
 
-    -DGGML_CUDA_MMQ_TYPES="q8_0;mxfp4" -DGGML_CUDA_FA_QUANTS="f16-f16"
+    -DGGML_CUDA_MMQ_TYPES="q8_0;mxfp4;q6_p;q5_p" -DGGML_CUDA_FA_QUANTS="f16-f16"
 
 Para usar modelos con otros formatos, compilar sin ellas.
 
@@ -25,6 +25,11 @@ En A y en B:
     export GGML_RPC_ONE_SEND=1
     export GGML_RPC_OVERLAP=1
     export GGML_RPC_GRAPH_CACHE=8
+    export GGML_CUDA_GDN_THREAD_COLS=4:8
+    export GGML_CUDA_VOLTA_MMQ_FP16_END=1
+    export GGML_CUDA_PAD_VEC4=1
+    export GGML_CUDA_VOLTA_MMVQ_QP=0
+    export GGML_CUDA_RESERVE_MIB=256
 
 Solo en B:
 
@@ -37,7 +42,7 @@ Solo en A:
     export GGML_SCHED_INPUT_SLOTS=1
     export GGML_RPC_PAD_KIB=16
     export LLAMA_WARMUP_UBATCH=1
-    export GGML_CUDA_RESERVE_MIB=256
+    export LLAMA_SPLIT_PACK=1
 
 `GGML_RPC_GRAPH_CACHE` tiene que valer lo mismo en las dos placas. `GGML_RPC_OVERLAP` y `GGML_CUDA_ASYNC_ENCODE` van juntas: B calcula un microlote mientras A calcula el anterior.
 
@@ -51,33 +56,54 @@ Opciones de `llama-server`, además del modelo y `--rpc`:
 
 Opcional: `--pre-read 8` relee la última respuesta mientras el servidor está libre, para clientes que no devuelven el razonamiento. Con 5 s de pausa el primer token baja de 0,83 a 0,45 s; sin pausa tarda 0,18 s más. Una consulta lo apaga con `"pre_read": false`. No tiene una prueba de calidad propia.
 
-Sin validar en Xavier y apagados por defecto: MTP, `--spec-type ngram-copy`, `LLAMA_PROMPT_SPLIT`, `LLAMA_SPLIT_PACK`, `LLAMA_CROP_LAST_LAYER`, `GGML_CUDA_GDN_THREAD_COLS` y `GGML_CUDA_VOLTA_MMQ_FP16_END`.
+### Opcional: matrices densas en 6 bits
+
+Solo en A, apagado por defecto:
+
+    export LLAMA_DENSE_TYPE='.=q6_p'
+
+Convierte las matrices densas de Q8_0 a 6 bits al cargar; el archivo del modelo no cambia. La generación sube de 13,75 a 16,13 t/s y quedan alrededor de 390 MiB más libres en A y 520 en B (mínimo en llama-bench). A cambio hay una pérdida de calidad chica pero medible: ver Calidad. Los binarios de A y B tienen que ser del mismo commit, porque el formato en memoria es propio.
+
+Sin validar en Xavier y apagados por defecto: MTP, `--spec-type ngram-copy`, `LLAMA_PROMPT_SPLIT` y `LLAMA_CROP_LAST_LAYER`.
 
 `ggml-rpc-server` guardaba grafos y capturas de CUDA que no volvía a usar. Con `GGML_RPC_GRAPH_CACHE=8` y `GGML_CUDA_GRAPH_MAX=2`, B queda estable en unos 3550 MiB disponibles tras 30 turnos y 348 consultas; antes, 2974.
 
 ## Medido con llama-bench
 
-| Prueba | Base f863e4313, ub 128 | Versión anterior de esta rama | Esta versión |
-|---|---:|---:|---:|
-| pp512 | 98,7 t/s | 234,8 t/s | 236,8 t/s |
-| pp2048 | 109,2 t/s | 331,6 t/s | 372,5 t/s |
-| pp3800 | sin medir | 346,2 t/s | 396,1 t/s |
-| tg128 | 10,31 t/s | 13,56 t/s | 13,65 t/s |
+| Prueba | Base f863e4313, ub 128 | Versión anterior de esta rama | Esta versión | Con 6 bits (opcional) |
+|---|---:|---:|---:|---:|
+| pp100 | sin medir | sin medir | 144,3 t/s | 144,3 t/s |
+| pp512 | 98,7 t/s | 236,8 t/s | 260,7 t/s | 262,1 t/s |
+| pp2048 | 109,2 t/s | 372,5 t/s | 405,7 t/s | 407,1 t/s |
+| pp3800 | sin medir | 396,1 t/s | 429,1 t/s | 430,8 t/s |
+| tg128 | 10,31 t/s | 13,65 t/s | 13,75 t/s | 16,13 t/s |
 
 ## Tiempo hasta el primer token en llama-server
 
 | Caso | Versión anterior | Esta versión |
 |---|---:|---:|
-| Turno de chat de 100 tokens | 0,83 s | 0,85 s |
-| 512 tokens | 2,36 s | 2,33 s |
-| 1000 tokens | sin medir | 3,37 s |
-| 2048 tokens | 6,48 s | 5,79 s |
-| 3800 tokens | 11,39 s | 9,99 s |
-| 8000 tokens | sin medir | 20,50 s |
+| 100 tokens | 0,85 s | 0,81 s |
+| 512 tokens | 2,33 s | 2,15 s |
+| 1000 tokens | 3,37 s | 3,15 s |
+| 2048 tokens | 5,79 s | 5,35 s |
+| 3800 tokens | 9,99 s | 9,22 s |
 
-Con y sin estos cambios, 142 de 142 respuestas del servidor tienen los mismos tokens. La medición del servidor se hizo sin `GGML_RPC_GRAPH_CACHE=8` ni `GGML_CUDA_GRAPH_MAX=2`, que se midieron en otra carga sin el solape. Las cuatro variables juntas corrieron en llama-bench.
+Los textos de las dos columnas no son los mismos, así que la diferencia es orientativa. Medido sin los 6 bits. Memoria disponible mínima en esa carga: 1472 MiB en A y 3928 en B.
+
+Sin `LLAMA_DENSE_TYPE`, el servidor da los mismos tokens que la versión anterior en las consultas comparadas.
 
 ## Calidad
+
+Con `LLAMA_DENSE_TYPE='.=q6_p'` y el resto de esta configuración, contra la base, en 25 573 posiciones (positivo es peor):
+
+| Texto | Cambio de perplejidad | Intervalo de 95 % |
+|---|---:|---:|
+| Todo | +0,24 % | +0,10 a +0,39 % |
+| Español | +0,32 % | +0,11 a +0,53 % |
+| Inglés | +0,28 % | +0,05 a +0,50 % |
+| Código | +0,05 % | -0,29 a +0,39 % |
+
+Sin los 6 bits, con los mismos textos, el cambio es 0,00 %, con un intervalo de -0,10 a +0,10 %. No se midieron respuestas largas ni uso de herramientas.
 
 `-cpt 0` cambia dónde se corta el prompt y puede cambiar algún token: contra `-cpt 4`, la perplejidad varía -0,04 % en 1050 posiciones, con un intervalo de 95 % de -0,51 % a +0,44 %.
 
@@ -95,4 +121,4 @@ El kernel de los expertos adapta la técnica de teselas FP16 con WMMA del proyec
 
 ## Volver atrás
 
-`-cpt 4`, `GGML_RPC_OVERLAP=0` y `GGML_CUDA_ASYNC_ENCODE=0`, `GGML_CUDA_VOLTA_MMQ_FP16=0`, `GGML_CUDA_VOLTA_MMQ_FP16_MIN=0`, sin `GGML_CUDA_XAVIER_Q8_0_ROUTES`, `GGML_CUDA_VOLTA_MXFP4_TAIL=0`, `GGML_CUDA_VOLTA_MXFP4_LOAD=0` y `GGML_CUDA_LAUNCH_QUEUE_OPS=0`, o no definirlas. `GGML_RPC_PREFETCH=0` en A y `GGML_RPC_GRAPH_UID=0` en B apagan los cambios de RPC que vienen encendidos.
+Sin `LLAMA_DENSE_TYPE` ni `LLAMA_SPLIT_PACK`, `GGML_CUDA_GDN_THREAD_COLS`, `GGML_CUDA_VOLTA_MMQ_FP16_END` y `GGML_CUDA_PAD_VEC4`; `-cpt 4`, `GGML_RPC_OVERLAP=0` y `GGML_CUDA_ASYNC_ENCODE=0`, `GGML_CUDA_VOLTA_MMQ_FP16=0`, `GGML_CUDA_VOLTA_MMQ_FP16_MIN=0`, sin `GGML_CUDA_XAVIER_Q8_0_ROUTES`, `GGML_CUDA_VOLTA_MXFP4_TAIL=0`, `GGML_CUDA_VOLTA_MXFP4_LOAD=0` y `GGML_CUDA_LAUNCH_QUEUE_OPS=0`, o no definirlas. `GGML_RPC_PREFETCH=0` en A y `GGML_RPC_GRAPH_UID=0` en B apagan los cambios de RPC que vienen encendidos.
