@@ -3055,7 +3055,7 @@ private:
     // i_buf: keep the state in this snapshot on the devices until materialize_snapshots(), -1 to copy it to host memory now
     // logits: (optional) of the last token of the prompt
     // is_mid: the checkpoint is not at the start or the end of a turn
-    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const int i_buf = -1, const float * logits = nullptr, bool is_mid = false) {
+    void create_checkpoint(server_slot & slot, const int id_task, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int i_buf = -1, const float * logits = nullptr, bool is_mid = false) {
         const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3132,6 +3132,10 @@ private:
             cur.logits.assign(logits, logits + llama_vocab_n_tokens(vocab));
         }
         if (i_buf >= 0 && can_snapshot()) {
+            if (snapshots_stay()) {
+                // the buffer of a checkpoint that was erased above
+                i_buf = snapshot_next_buf();
+            }
             materialize_snapshot(i_buf);
             cur.snapshot_id = llama_state_seq_snapshot(ctx_tgt, i_buf, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             if (cur.snapshot_id != 0) {
@@ -3169,11 +3173,16 @@ private:
         return ckpt && ckpt->data_tgt.empty();
     }
 
+    // every checkpoint has a buffer on the devices, so none has to be copied to host memory to make room for another
+    bool snapshots_stay() const {
+        return (size_t) params_base.checkpoint_buffers >= (size_t) std::max(params_base.n_ctx_checkpoints, 0)*slots.size();
+    }
+
     // buffers for the next snapshot: first the ones without a checkpoint, then the ones that were copied, then the oldest one
     int snapshot_next_buf() const {
         int res = 0;
         std::pair<int, uint64_t> best = { INT_MAX, 0 };
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
             const auto ckpt = snapshot_owner[i].lock();
             const std::pair<int, uint64_t> cur = { !ckpt ? 0 : !ckpt->data_tgt.empty() ? 1 : 2, ckpt ? ckpt->snapshot_id : 0 };
             if (cur < best) {
@@ -3187,7 +3196,7 @@ private:
     // the next snapshot would have to wait for the copy of an older one: copy a small part of it with every generated token
     void prefetch_snapshot() {
         const int i_buf = snapshot_next_buf();
-        if (!snapshot_is_pending(i_buf)) {
+        if (snapshots_stay() || !snapshot_is_pending(i_buf)) {
             return;
         }
         static constexpr size_t max_size = 1024*1024;
@@ -3206,7 +3215,7 @@ private:
         // a state to get the sizes from
         llama_token token = std::max(llama_vocab_bos(vocab), 0);
         if (llama_decode(ctx_tgt, llama_batch_get_one(&token, 1)) == 0) {
-            for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+            for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
                 llama_state_seq_snapshot(ctx_tgt, i, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             }
         }
@@ -3219,7 +3228,7 @@ private:
     // the copy of a snapshot to host memory waits for the devices, and they still work on the previous batches. So a prompt has at most one
     // of these that was not copied: the next one replaces it. The other buffers are for the end of the prompt.
     int snapshot_buf_mid(server_slot & slot) {
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
             if (!snapshot_is_pending(i)) {
                 continue;
             }
@@ -3232,7 +3241,7 @@ private:
             }
         }
         const int i_buf = snapshot_next_buf();
-        return snapshot_is_pending(i_buf) ? -1 : i_buf;
+        return snapshot_is_pending(i_buf) && !snapshots_stay() ? -1 : i_buf;
     }
 
     // copies the snapshot of the devices to its checkpoint in host memory, if it still exists
@@ -3252,7 +3261,7 @@ private:
     }
 
     void materialize_snapshots() {
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
             materialize_snapshot(i);
         }
     }
@@ -3283,8 +3292,8 @@ private:
             }
         }
 
-        for (int i = 0; i < LLAMA_STATE_SNAPSHOT_N_BUF; ++i) {
-            if (!snapshot_is_pending(i)) {
+        for (int i = 0; i < params_base.checkpoint_buffers; ++i) {
+            if (snapshots_stay() || !snapshot_is_pending(i)) {
                 continue;
             }
             static constexpr size_t max_size = 4*1024*1024;

@@ -238,11 +238,11 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 // state snapshot
 //
 
-// Copy the state of a sequence to device buffers. A context has LLAMA_STATE_SNAPSHOT_N_BUF snapshots, a new one replaces the one in i_buf.
+// Copy the state of a sequence to device buffers. A context has up to LLAMA_STATE_SNAPSHOT_N_BUF snapshots, a new one replaces the one in i_buf.
 // The buffers are allocated at the first use, each has the size of the state.
 // The copies are queued after the work of the last decode, one graph per backend, so this does not wait for the devices.
 // Returns the id of the snapshot, or 0 if it could not be made.
-#define LLAMA_STATE_SNAPSHOT_N_BUF 2
+#define LLAMA_STATE_SNAPSHOT_N_BUF 8
 
 LLAMA_API uint64_t llama_state_seq_snapshot(struct llama_context * ctx, int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags);
 

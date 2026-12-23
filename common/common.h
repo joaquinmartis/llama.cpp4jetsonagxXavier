@@ -683,6 +683,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t checkpoint_buffers  = 2;     // context checkpoints that can stay on the devices (checkpoint_tail = 0)
     int32_t checkpoint_tail     = 4;     // prompt tokens evaluated after the last context checkpoint (4 = split like upstream)
     int32_t pre_read            = 0;     // tokens per batch to read the start of the next chat turn while the server is idle, 0 = off
     bool    pre_read_dropped    = false; // assume that clients do not send the reasoning back until one does

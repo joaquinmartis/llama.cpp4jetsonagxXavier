@@ -1727,6 +1727,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_TAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-buffers"}, "N",
+        string_format("number of context checkpoints that can stay in device memory with --checkpoint-tail 0 (default: %d)\n"
+            "with at least --ctx-checkpoints buffers for every slot, the checkpoints are not copied to host memory", params.checkpoint_buffers),
+        [](common_params & params, int value) {
+            if (value < 2 || value > 8) {
+                throw std::invalid_argument("checkpoint-buffers must be between 2 and 8");
+            }
+            params.checkpoint_buffers = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_BUFFERS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--pre-read"}, "N",
         string_format("after a chat response, read the start of the next turn (the response as the chat template renders it later) while the server is idle, "
             "in batches of N tokens (default: %d, 0 = off)\n"
