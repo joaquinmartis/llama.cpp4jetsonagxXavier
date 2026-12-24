@@ -1320,12 +1320,15 @@ private:
 
     static std::vector<ggml_ab_rpc_info> ab_rpc(const ggml_ab_values * values) {
         std::vector<ggml_ab_rpc_info> res;
-        for (ggml_backend_reg_t reg : ab_regs("ggml_backend_rpc_ab")) {
-            if (ggml_backend_reg_dev_count(reg) == 0) {
+        std::set<std::string> endpoints;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            // the description of the devices of a RPC server is its endpoint
+            const char * endpoint = ggml_backend_dev_description(dev);
+            if (!reg || !ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_ab") || !endpoints.insert(endpoint).second) {
                 continue;
             }
-            // the description of the devices of a RPC server is its endpoint
-            const char * endpoint = ggml_backend_dev_description(ggml_backend_reg_dev_get(reg, 0));
             res.emplace_back();
             ((ggml_backend_rpc_ab_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_ab"))(endpoint, values, &res.back());
         }
@@ -1429,7 +1432,9 @@ private:
     bool ab_apply(const ab_config & config, json & info) {
         const ggml_ab_counts before = ab_counts();
 
-        llama_synchronize(ctx_tgt);
+        if (ctx_tgt) { // null if the last change failed
+            llama_synchronize(ctx_tgt);
+        }
         spec.reset();
         spec_init.reset();
         ctx_dft   = nullptr;
