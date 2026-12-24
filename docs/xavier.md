@@ -82,13 +82,15 @@ Sin validar en Xavier y apagados por defecto: MTP, `--spec-type ngram-copy`, `LL
 
 | Caso | Versión anterior | Esta versión |
 |---|---:|---:|
-| 100 tokens | 0,85 s | 0,81 s |
-| 512 tokens | 2,33 s | 2,15 s |
-| 1000 tokens | 3,37 s | 3,15 s |
-| 2048 tokens | 5,79 s | 5,35 s |
-| 3800 tokens | 9,99 s | 9,22 s |
+| 35 tokens | 0,48 s | 0,44 s |
+| 100 tokens | 0,81 s | 0,77 s |
+| 250 tokens | 1,30 s | 1,25 s |
+| 512 tokens | 2,13 s | 2,09 s |
+| 1000 tokens | 3,15 s | 3,08 s |
+| 2048 tokens | 5,28 s | 5,24 s |
+| 3800 tokens | 9,19 s | 9,15 s |
 
-Los textos de las dos columnas no son los mismos, así que la diferencia es orientativa. Medido sin los 6 bits. Memoria disponible mínima en esa carga: 1472 MiB en A y 3928 en B.
+El segundo token llega en 0,10 s; antes, 0,14 s. Las dos columnas usan los mismos textos y dan los mismos tokens. Medido sin los 6 bits. Entre una carga y otra del mismo modelo, la memoria disponible mínima en A varió de 1356 a 1645 MiB.
 
 Sin `LLAMA_DENSE_TYPE`, el servidor da los mismos tokens que la versión anterior en las consultas comparadas.
 
