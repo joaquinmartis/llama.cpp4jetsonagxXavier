@@ -179,6 +179,20 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     return scratch;
 }
 
+// [TAG_CUDA_CONTEXT_POOL] the streams and the cuBLAS handles of the backends that are freed, for the next ones. On Jetson with CUDA 11.4
+// the available memory goes down each time that the contexts are created again, although every object is destroyed. The cause is not
+// confirmed, so this only avoids to create these ones again
+cudaStream_t ggml_cuda_stream_take(int device);
+void         ggml_cuda_stream_give(int device, cudaStream_t stream); // waits for its work
+
+struct ggml_cuda_blas_handle {
+    cublasHandle_t handle         = nullptr;
+    void *         workspace      = nullptr;
+    size_t         workspace_size = 0;
+};
+ggml_cuda_blas_handle ggml_cuda_blas_take(int device); // empty if there is none
+void                  ggml_cuda_blas_give(int device, const ggml_cuda_blas_handle & blas);
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -253,7 +267,7 @@ struct ggml_backend_cuda_context {
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            streams[device][stream] = ggml_cuda_stream_take(device);
         }
         return streams[device][stream];
     }
@@ -265,6 +279,17 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
+            const ggml_cuda_blas_handle blas = ggml_cuda_blas_take(device);
+            if (blas.handle != nullptr) {
+                cublas_handles[device][curr_stream_no] = blas.handle;
+                CUBLAS_CHECK(cublasSetStream(blas.handle, stream()));
+                if (blas.workspace != nullptr) {
+                    cublas_workspaces[device][curr_stream_no] = blas.workspace;
+                    cublas_workspace_sizes[device]            = blas.workspace_size;
+                    CUBLAS_CHECK(cublasSetWorkspace(blas.handle, blas.workspace, blas.workspace_size));
+                }
+                return blas.handle;
+            }
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));

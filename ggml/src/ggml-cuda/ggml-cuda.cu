@@ -1139,31 +1139,90 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// [TAG_CUDA_CONTEXT_POOL] never freed: the destructors of the process run after the ones of the CUDA runtime
+struct ggml_cuda_context_pool {
+    std::mutex                         mutex;
+    std::vector<cudaStream_t>          streams[GGML_CUDA_MAX_DEVICES];
+    std::vector<ggml_cuda_blas_handle> blas[GGML_CUDA_MAX_DEVICES];
+};
+
+static ggml_cuda_context_pool & ggml_cuda_get_context_pool() {
+    static ggml_cuda_context_pool * pool = new ggml_cuda_context_pool;
+    return *pool;
+}
+
+cudaStream_t ggml_cuda_stream_take(int device) {
+    auto & pool = ggml_cuda_get_context_pool();
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        auto & streams = pool.streams[device];
+        if (!streams.empty()) {
+            cudaStream_t stream = streams.back();
+            streams.pop_back();
+            return stream;
+        }
+    }
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    return stream;
+}
+
+void ggml_cuda_stream_give(int device, cudaStream_t stream) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    auto & pool = ggml_cuda_get_context_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.streams[device].push_back(stream);
+}
+
+ggml_cuda_blas_handle ggml_cuda_blas_take(int device) {
+    auto & pool = ggml_cuda_get_context_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    ggml_cuda_blas_handle blas;
+    if (!pool.blas[device].empty()) {
+        blas = pool.blas[device].back();
+        pool.blas[device].pop_back();
+    }
+    return blas;
+}
+
+void ggml_cuda_blas_give(int device, const ggml_cuda_blas_handle & blas) {
+    auto & pool = ggml_cuda_get_context_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.blas[device].push_back(blas);
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    ggml_cuda_set_device(device);
+    for (cudaStream_t launch_stream : launch_streams) {
+        if (launch_stream != nullptr) {
+            ggml_cuda_stream_give(device, launch_stream);
+        }
+    }
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (streams[i][j] != nullptr) {
+                ggml_cuda_set_device(i);
+                ggml_cuda_stream_give(i, streams[i][j]);
+            }
+        }
+    }
+    ggml_cuda_set_device(device);
+#ifdef USE_CUDA_GRAPH
+    cuda_graphs.clear(); // nothing runs now
+#endif // USE_CUDA_GRAPH
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
     if (launch_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(launch_event));
     }
-    for (cudaStream_t launch_stream : launch_streams) {
-        if (launch_stream != nullptr) {
-            CUDA_CHECK(cudaStreamDestroy(launch_stream));
-        }
-    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
-            if (streams[i][j] != nullptr) {
-                CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
-            }
             if (cublas_handles[i][j] != nullptr) {
-                CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
-            }
-            if (cublas_workspaces[i][j] != nullptr) {
-                CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+                ggml_cuda_blas_give(i, { cublas_handles[i][j], cublas_workspaces[i][j], cublas_workspace_sizes[i] });
             }
         }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
@@ -3274,7 +3333,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (queue_ops > 0 && queue_n_ops++ >= queue_ops && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     cudaStream_t & next = cuda_ctx->launch_streams[queue_n_sets++ % cuda_ctx->n_launch_streams];
                     if (next == nullptr) {
-                        CUDA_CHECK(cudaStreamCreateWithFlags(&next, cudaStreamNonBlocking));
+                        next = ggml_cuda_stream_take(cuda_ctx->device);
                     }
                     cuda_ctx->launch_stream_set(next);
                     queue_n_ops = 1;
