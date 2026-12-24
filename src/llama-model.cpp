@@ -22,6 +22,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <cmath>
 #include <functional>
+#include <future>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -2218,9 +2220,62 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         });
     }
 
+    // LLAMA_LOAD_PARALLEL=1: a thread for each RPC server loads its tensors, while this one loads the others.
+    // Each thread opens the file again. Not with mmap, nor with the options that change the types of the tensors
+    std::vector<std::future<bool>> loads;
+    std::atomic<bool> load_cancelled = false;
+    struct load_guard { // the threads use the variables above, also if this one throws
+        std::vector<std::future<bool>> & loads;
+        std::atomic<bool> & cancelled;
+        ~load_guard() {
+            cancelled = true;
+            for (auto & load : loads) {
+                if (load.valid()) {
+                    load.wait();
+                }
+            }
+        }
+    } guard { loads, load_cancelled };
+    const char * env_parallel = getenv("LLAMA_LOAD_PARALLEL");
+    if (env_parallel != nullptr && atoi(env_parallel) != 0 && !ml.use_mmap && !ml.files.empty() && ml.files[0]->path()[0] != '\0' && !ml.dense_stats) {
+        const auto is_rpc = [](const std::vector<ggml_backend_buffer_t> & bufs) {
+            ggml_backend_dev_t dev = bufs.empty() ? nullptr : ggml_backend_buft_get_device(ggml_backend_buffer_get_type(bufs[0]));
+            return dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "RPC") == 0;
+        };
+        const auto first_rpc = std::stable_partition(ctx_bufs.begin(), ctx_bufs.end(), [&](const auto & x) { return !is_rpc(x.second); });
+        if (first_rpc != ctx_bufs.begin()) {
+            for (auto it = first_rpc; it != ctx_bufs.end(); ++it) {
+                loads.push_back(std::async(std::launch::async, [&ml, &load_cancelled, ctx = it->first, bufs = it->second]() mutable {
+                    const int64_t t_start = ggml_time_us();
+                    const llama_files files = ml.reopen_files();
+                    const auto go_on = [](float, void * cancelled) { return !((std::atomic<bool> *) cancelled)->load(); };
+                    if (!ml.load_all_data(ctx, bufs, nullptr, go_on, &load_cancelled, &files)) {
+                        return false;
+                    }
+                    LLAMA_LOG_INFO("load_tensors: %s loaded in %.1f s, in parallel\n", ggml_backend_buffer_name(bufs[0]), (ggml_time_us() - t_start)/1e6);
+                    return true;
+                }));
+            }
+            ctx_bufs.erase(first_rpc, ctx_bufs.end());
+        }
+    }
+
     // load tensor data
+    const int64_t t_load_us = ggml_time_us();
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+            return false;
+        }
+    }
+
+    if (!loads.empty()) {
+        LLAMA_LOG_INFO("%s: the tensors of this process loaded in %.1f s, waiting for the RPC servers\n", __func__, (ggml_time_us() - t_load_us)/1e6);
+        for (auto & load : loads) {
+            if (!load.get()) {
+                return false;
+            }
+        }
+        if (params.progress_callback && !params.progress_callback(1.0f, params.progress_callback_user_data)) {
             return false;
         }
     }

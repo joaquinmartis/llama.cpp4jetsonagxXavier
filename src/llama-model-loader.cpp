@@ -1929,12 +1929,26 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+llama_files llama_model_loader::reopen_files() const {
+    llama_files res;
+    for (const auto & file : files) {
+        res.emplace_back(new llama_file(file->path(), "rb", use_direct_io));
+        // the tensors were looked up in the first one, it must not have changed since
+        if (res.back()->size() != file->size()) {
+            throw std::runtime_error(format("the size of '%s' changed during the load", file->path()));
+        }
+    }
+    return res;
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
         llama_mlocks * lmlocks,
         llama_progress_callback progress_callback,
-        void * progress_callback_user_data) {
+        void * progress_callback_user_data,
+        const llama_files * src) {
+    const llama_files & files = src != nullptr ? *src : this->files;
     if (files.empty()) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             set_tensor_data(t, set_tensor_data_ud);
