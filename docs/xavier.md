@@ -45,6 +45,7 @@ Solo en A:
     export LLAMA_GRAPH_SLOTS=2
     export LLAMA_HC_STEP=1
     export LLAMA_ROUTER_BF16=2
+    export LLAMA_GDN_JOIN=1
 
 `GGML_RPC_GRAPH_CACHE` tiene que valer lo mismo en las dos placas. `GGML_RPC_OVERLAP` y `GGML_CUDA_ASYNC_ENCODE` van juntas: B calcula un microlote mientras A calcula el anterior.
 
@@ -74,7 +75,7 @@ Sin validar en Xavier y apagados por defecto: MTP, `--spec-type ngram-copy`, `LL
 
 ## Medido con llama-bench
 
-Esta tabla es anterior al kernel `MXFP4_SHORT`, a `LLAMA_GRAPH_SLOTS` y a los ruteadores en BF16. Con ellos, la generación medida en llama-server sube 6 %: ver la sección siguiente.
+Esta tabla es anterior al kernel `MXFP4_SHORT`, a `LLAMA_GRAPH_SLOTS` y a los ruteadores en BF16. Con ellos y con `LLAMA_GDN_JOIN`, la generación medida en llama-server sube 8 %: ver la sección siguiente.
 
 | Prueba | Base f863e4313, ub 128 | Versión anterior de esta rama | Esta versión | Con 6 bits (opcional) |
 |---|---:|---:|---:|---:|
@@ -96,7 +97,7 @@ Esta tabla es anterior al kernel `MXFP4_SHORT`, a `LLAMA_GRAPH_SLOTS` y a los ru
 | 2048 tokens | 5,24 s | 5,05 s |
 | 3800 tokens | 9,15 s | 8,80 s |
 | Segundo token, turnos de 35 a 250 | 0,10 s | 0,07 s |
-| Generación, cinco clases de texto | 13,4 a 13,5 t/s | 14,2 a 14,3 t/s |
+| Generación, cinco clases de texto | 13,4 a 13,5 t/s | 14,5 t/s |
 
 Las dos columnas usan los mismos textos y dan los mismos tokens. Medido sin los 6 bits. Memoria disponible mínima en esa carga: 1490 MiB en A y 3675 en B; en A varió hasta 290 MiB entre una carga y otra.
 
@@ -131,4 +132,4 @@ El kernel de los expertos adapta la técnica de teselas FP16 con WMMA del proyec
 
 ## Volver atrás
 
-Sin `GGML_CUDA_VOLTA_MXFP4_SHORT`, `GGML_CUDA_BF16_AS_F32`, `LLAMA_GRAPH_SLOTS`, `LLAMA_HC_STEP` y `LLAMA_ROUTER_BF16`. Sin `LLAMA_DENSE_TYPE` ni `LLAMA_SPLIT_PACK`, `GGML_CUDA_GDN_THREAD_COLS`, `GGML_CUDA_VOLTA_MMQ_FP16_END` y `GGML_CUDA_PAD_VEC4`; `-cpt 4`, `GGML_RPC_OVERLAP=0` y `GGML_CUDA_ASYNC_ENCODE=0`, `GGML_CUDA_VOLTA_MMQ_FP16=0`, `GGML_CUDA_VOLTA_MMQ_FP16_MIN=0`, sin `GGML_CUDA_XAVIER_Q8_0_ROUTES`, `GGML_CUDA_VOLTA_MXFP4_TAIL=0`, `GGML_CUDA_VOLTA_MXFP4_LOAD=0` y `GGML_CUDA_LAUNCH_QUEUE_OPS=0`, o no definirlas. `GGML_RPC_PREFETCH=0` en A y `GGML_RPC_GRAPH_UID=0` en B apagan los cambios de RPC que vienen encendidos.
+Sin `GGML_CUDA_VOLTA_MXFP4_SHORT`, `GGML_CUDA_BF16_AS_F32`, `LLAMA_GRAPH_SLOTS`, `LLAMA_HC_STEP`, `LLAMA_ROUTER_BF16` y `LLAMA_GDN_JOIN`. Sin `LLAMA_DENSE_TYPE` ni `LLAMA_SPLIT_PACK`, `GGML_CUDA_GDN_THREAD_COLS`, `GGML_CUDA_VOLTA_MMQ_FP16_END` y `GGML_CUDA_PAD_VEC4`; `-cpt 4`, `GGML_RPC_OVERLAP=0` y `GGML_CUDA_ASYNC_ENCODE=0`, `GGML_CUDA_VOLTA_MMQ_FP16=0`, `GGML_CUDA_VOLTA_MMQ_FP16_MIN=0`, sin `GGML_CUDA_XAVIER_Q8_0_ROUTES`, `GGML_CUDA_VOLTA_MXFP4_TAIL=0`, `GGML_CUDA_VOLTA_MXFP4_LOAD=0` y `GGML_CUDA_LAUNCH_QUEUE_OPS=0`, o no definirlas. `GGML_RPC_PREFETCH=0` en A y `GGML_RPC_GRAPH_UID=0` en B apagan los cambios de RPC que vienen encendidos.
