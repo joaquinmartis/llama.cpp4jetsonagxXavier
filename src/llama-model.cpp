@@ -2054,6 +2054,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         can_prefetch.insert(per_layer_tok_embd);
     }
 
+    // see llama_context::prefetch_embd_rows()
+    if (tok_embd && ml.lazy.has(tok_embd)) {
+        LLAMA_LOG_INFO("%s: '%s' (%.2f MiB) stays in the file, the rows of each batch are read ahead\n",
+                __func__, tok_embd->name, ggml_nbytes(tok_embd)/1024.0/1024.0);
+
+        can_prefetch.insert(tok_embd);
+    }
+
     // populate tensors_by_name
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {

@@ -2653,6 +2653,32 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+void llama_context::prefetch_embd_rows(const llama_batch_ext & batch) const {
+    // the tokens of a draft context were in a batch of its parent
+    if (ctx_parent != nullptr || model.can_prefetch.count(model.tok_embd) == 0) {
+        return;
+    }
+    static const bool disabled = [] {
+        const char * env = getenv("LLAMA_LAZY_ROWS_AHEAD");
+        return env != nullptr && atoi(env) == 0;
+    }();
+    if (disabled) {
+        return;
+    }
+
+    std::vector<int32_t> rows;
+    rows.reserve(batch.tokens.size());
+    for (const auto & t : batch.tokens) {
+        if (t.id >= 0) {
+            rows.push_back(t.id);
+        }
+    }
+    // a single row is read by the graph right away
+    if (rows.size() > 1) {
+        llama_prefetch_rows(model.tok_embd, rows.data(), rows.size());
+    }
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2727,6 +2753,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+
+    prefetch_embd_rows(batch_inp);
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();

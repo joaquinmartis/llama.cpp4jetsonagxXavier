@@ -228,6 +228,10 @@ struct llama_context {
     uint64_t state_seq_snapshot         (int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags);
     bool     state_seq_snapshot_restore (uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags);
     bool     state_seq_snapshot_prefetch(uint64_t id, size_t max_size);
+
+    // with --lazy-mode on: ask for the rows of tok_embd of the whole batch at once, the graph would wait for one page after another.
+    // LLAMA_LAZY_ROWS_AHEAD=0: do not
+    void prefetch_embd_rows(const llama_batch_ext & batch) const;
     size_t   state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, size_t size);
 
     bool state_load_file(
