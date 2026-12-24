@@ -494,6 +494,12 @@ private:
         llm_graph_result *                  gf_res_prev_active = nullptr;
     };
     std::vector<graph_slot> graph_slots;
+
+    // [TAG_RS_PLAIN] a token without a draft before it, the usual one when the drafts are rare, does not need the graph that replays and
+    // keeps the pending tokens. The graph that needs it for one token goes to the last slot. LLAMA_RS_PLAIN=0: always the same graph
+    bool rs_plain = false;
+    bool rs_plain_ubatch(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) const;
+
     size_t                  graph_slot_cur = 0;
 
     // [TAG_OUTPUT_SPLIT] nullptr if the output device computes all the logits

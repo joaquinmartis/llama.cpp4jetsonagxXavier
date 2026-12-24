@@ -494,7 +494,9 @@ llama_context::llama_context(
         const char * env = getenv("LLAMA_GRAPH_SLOTS");
         // the MoE cache can keep experts in the compute buffers
         const int n_slots = env && cparams.moe_cache_size == 0 ? std::min(std::max(atoi(env), 0), 16) : 0;
-        graph_slots.resize(1 + n_slots);
+        const char * env_plain = getenv("LLAMA_RS_PLAIN");
+        rs_plain = n_slots > 0 && cparams.rs_replay && (env_plain == nullptr || atoi(env_plain) != 0);
+        graph_slots.resize(1 + n_slots + (rs_plain ? 1 : 0));
     }
 
     {
@@ -893,6 +895,16 @@ void llama_context::graph_slot_select(size_t i) {
     gf_res_prev_active = next.gf_res_prev_active;
 
     graph_slot_cur = i;
+}
+
+bool llama_context::rs_plain_ubatch(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) const {
+    if (!rs_plain || ubatch.n_tokens != 1 || n_outputs == 0) {
+        return false;
+    }
+    const auto * hctx = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
+    const auto * rctx = hctx ? hctx->get_recr() : dynamic_cast<const llama_memory_recurrent_context *>(mctx);
+    // in place: there are no pending rows of other cells to move
+    return rctx && rctx->get_rs_in_place() && rctx->get_rs_rep(0) == 0;
 }
 
 void llama_context::graph_slots_reset() {
@@ -2252,7 +2264,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     reserve_update_indexer(mctx);
 
-    graph_slot_select(n_outputs > 0 && ubatch.n_tokens < graph_slots.size() ? ubatch.n_tokens : 0);
+    const bool   plain   = rs_plain_ubatch(ubatch, mctx);
+    const size_t n_slots = graph_slots.size() - (rs_plain ? 1 : 0);
+    if (rs_plain && !plain && n_outputs > 0 && ubatch.n_tokens == 1) {
+        graph_slot_select(n_slots);
+    } else {
+        graph_slot_select(n_outputs > 0 && ubatch.n_tokens < n_slots ? ubatch.n_tokens : 0);
+    }
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -2260,6 +2278,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     auto gparams = graph_params(res, ubatch, mctx, gtype);
+    gparams.cparams.rs_plain = plain;
     gparams.split_output = output_split && mctx && n_outputs > 0 && n_outputs <= llama_output_split::N_OUTPUTS_MAX &&
             logits.data != nullptr && sampling.samplers.empty() && loras->empty() && !cparams.embeddings && cparams.cb_eval == nullptr;
 

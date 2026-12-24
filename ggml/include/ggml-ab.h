@@ -37,6 +37,7 @@ inline constexpr ggml_ab_var GGML_AB_VARS[] = {
     { "GGML_CUDA_ASYNC_ENCODE",               true  },
     { "LLAMA_GRAPH_SLOTS",                    false },
     { "LLAMA_OUTPUT_SPLIT",                   false },
+    { "LLAMA_RS_PLAIN",                       false },
     { "LLAMA_PROMPT_SPLIT",                   false },
     { "LLAMA_PROMPT_SPLIT_TAPER",             false },
     { "LLAMA_SPEC_MIN_ACCEPT",                false },

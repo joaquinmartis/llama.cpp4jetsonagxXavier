@@ -129,7 +129,7 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
 // back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
 // the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
 // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
-// stays valid and the scheduler never re-plans.
+// stays valid and the scheduler never re-plans. The exception is cparams.rs_plain, whose graph has its own scheduler.
 static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
     return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
 }
@@ -302,12 +302,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        b,
         ggml_tensor *        s,
         int                  il) {
-    if (cparams.rs_replay) {
+    // the pending rows are not read and not written: the token has nothing to replay and it cannot be rolled back
+    if (cparams.rs_replay && !cparams.rs_plain) {
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }
 
     // a rollback replays the kept tokens, the gdn op does not write state snapshots
-    GGML_ASSERT(cparams.n_rs_seq == 0);
+    GGML_ASSERT(cparams.n_rs_seq == 0 || cparams.rs_plain);
 
     const auto    kv_head = inp->mctx->get_head();
     const int64_t n_seqs  = s->ne[3];
