@@ -19,7 +19,7 @@ static __global__ void top_k_mask_kernel(
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
-        const bool vec) {
+        const bool vec, const bool prefix) {
     ggml_cuda_pdl_lc();
 
     const int64_t ir = blockIdx.x;
@@ -27,6 +27,7 @@ static __global__ void top_k_mask_kernel(
     const int64_t i2 = (ir / ne1) % ne2;
     const int64_t i3 = ir / (ne1*ne2);
 
+    // prefix: the row is the number of visible cells
     const T       * mask_row  = mask  + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3;
     T             * dst_row   = dst   + i1*sd1 + i2*sd2 + i3*sd3;
     const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
@@ -53,12 +54,15 @@ static __global__ void top_k_mask_kernel(
 
     __syncthreads();
 
+    const int32_t n_visible = prefix ? *(const int32_t *) mask_row : 0;
+    const T       zero      = ggml_cuda_cast<T>(0.0f);
+
     // one thread per pick or extra cell; cells kept twice get the same value
     for (int64_t i = threadIdx.x; i < n_top + n_extra; i += blockDim.x) {
         if (i >= n_top) {
             const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = !prefix ? mask_row[c] : c < n_visible ? zero : ninf;
             }
             continue;
         }
@@ -72,14 +76,14 @@ static __global__ void top_k_mask_kernel(
         }
         if (!blocks) {
             if (p < n_kv) {
-                dst_row[p] = mask_row[p];
+                dst_row[p] = !prefix ? mask_row[p] : p < n_visible ? zero : ninf;
             }
             continue;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k*sb0 + p*sb1];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = !prefix ? mask_row[c] : c < n_visible ? zero : ninf;
             }
         }
     }
@@ -93,9 +97,13 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
 
-    const int64_t n_kv = mask->ne[0];
+    // an I32 mask has the number of visible cells of each row
+    const bool   prefix = mask->type == GGML_TYPE_I32;
+    const size_t sm     = prefix ? sizeof(int32_t) : sizeof(T);
 
-    GGML_ASSERT(dst->nb[0] == sizeof(T) && mask->nb[0] == sizeof(T));
+    const int64_t n_kv = dst->ne[0];
+
+    GGML_ASSERT(dst->nb[0] == sizeof(T) && mask->nb[0] == sm);
     GGML_ASSERT(dst->nb[1] % sizeof(T) == 0 && mask->nb[1] % sizeof(T) == 0);
 
     // 16-byte stores need every dst row aligned
@@ -127,7 +135,7 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
-            vec);
+            vec, prefix);
 }
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

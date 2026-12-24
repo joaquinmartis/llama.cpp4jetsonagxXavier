@@ -11971,10 +11971,13 @@ void ggml_compute_forward_top_k_mask(
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
 
-    GGML_ASSERT(dst->type == mask->type);
+    // an I32 mask has the number of visible cells of each row
+    const bool prefix = mask->type == GGML_TYPE_I32;
+
+    GGML_ASSERT(dst->type == mask->type || (prefix && dst->type == GGML_TYPE_F16));
     GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
 
-    const int64_t n_kv    = mask->ne[0];
+    const int64_t n_kv    = dst->ne[0];
     const int64_t ne1     = dst->ne[1];
     const int64_t ne2     = dst->ne[2];
     const int64_t n_rows  = ggml_nrows(dst);
@@ -12010,7 +12013,11 @@ void ggml_compute_forward_top_k_mask(
 
         auto keep = [&](int32_t c) {
             if (c >= 0 && c < n_kv) {
-                memcpy(dst_row + c*ts, mask_row + c*ts, ts);
+                if (!prefix) {
+                    memcpy(dst_row + c*ts, mask_row + c*ts, ts);
+                } else if (c < *(const int32_t *) mask_row) {
+                    memset(dst_row + c*ts, 0, ts);
+                }
             }
         };
 
@@ -13011,7 +13018,7 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13075,7 +13082,11 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (m->type == GGML_TYPE_I32) {
+                    dst_row[ik] = score + (ik < *(const int32_t *) m_row ? 0.0f : -INFINITY);
+                } else {
+                    dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                }
             }
         }
     }

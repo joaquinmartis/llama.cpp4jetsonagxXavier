@@ -2152,6 +2152,43 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+bool llama_kv_cache::is_causal_prefix(const llama_ubatch & ubatch, const slot_info & sinfo, uint32_t & n_first) const {
+    if (n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || ubatch.n_pos != 1 || ubatch.n_tokens == 0 || !sinfo.is_contiguous()) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id) {
+            return false;
+        }
+    }
+
+    const auto & cells = v_cells[0];
+
+    n_first = sinfo.head();
+
+    // the tokens are the last cells and there are no free cells or cells of other sequences before them
+    const uint32_t n_cells = n_first + ubatch.n_tokens;
+    if (cells.used_max_p1() != n_cells || cells.get_used() != n_cells || cells.seq_n_cells(seq_id) != n_cells) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (cells.pos_get(n_first + i) != ubatch.pos[i]) {
+            return false;
+        }
+    }
+
+    for (uint32_t i = 1; i < n_cells; ++i) {
+        if (cells.pos_get(i) <= cells.pos_get(i - 1)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
@@ -3307,6 +3344,17 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
 void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         const llama_ubatch * ubatch, uint32_t kpool) const {
     kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
+}
+
+bool llama_kv_cache_context::is_causal_prefix(const llama_ubatch & ubatch, uint32_t & n_first) const {
+    n_first = 0;
+
+    // full cache, to reserve
+    if (ubatches.empty()) {
+        return kv->get_n_stream() == 1;
+    }
+
+    return kv->is_causal_prefix(ubatch, sinfos[i_cur], n_first);
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
