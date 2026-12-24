@@ -2219,6 +2219,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_pause    = 0; // tokens left without drafts
         int n_next     = N_PAUSE_MIN;
 
+        void reset() {
+            n_window   = N_WINDOW;
+            n_draft    = 0;
+            n_accepted = 0;
+            n_pause    = 0;
+            n_next     = N_PAUSE_MIN;
+        }
+
         // returns true if a pause starts
         bool update(int n_draft_cur, int n_accepted_cur) {
             n_draft    += n_draft_cur;
@@ -2451,6 +2459,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         late_hidden = false;
         gate_pos[seq_id]   = -1;
         gate_draft[seq_id] = 0;
+        gate.reset(); // the acceptance depends on the text: a request does not start with the pause or the counts of the last one
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
