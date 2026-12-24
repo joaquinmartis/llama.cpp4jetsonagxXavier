@@ -1,5 +1,9 @@
 #include "common.h"
 
+#include "ggml-mask-prefix.h"
+
+#include <numeric>
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -698,6 +702,111 @@ struct test_flash_attn_ext_kv_rows : public test_case {
                 std::vector<ggml_fp16_t> h(f.size());
                 ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
                 ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// attention of each token over a list of cells (kv_rows) against the attention over all the cells with a mask of the same cells.
+// Both are in one graph, so each backend is also compared with itself, token by token
+struct test_flash_attn_ext_gather : public test_case {
+    const int64_t hs;
+    const int64_t gqa;
+    const int64_t n_cells;  // cells of the K/V cache
+    const int64_t n_top;    // cells of each token
+    const int64_t nb;       // tokens
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    std::string vars() override {
+        return "gather," + VARS_TO_STR5(hs, gqa, n_cells, n_top, nb);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_gather(int64_t hs = 256, int64_t gqa = 16, int64_t n_cells = 16384, int64_t n_top = 2048, int64_t nb = 4)
+        : hs(hs), gqa(gqa), n_cells(n_cells), n_top(n_top), nb(nb) {}
+
+    // the largest error of a token: list against mask in each backend, and between the backends
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t row = hs*gqa;
+        GGML_ASSERT(n == 2*row*nb);
+        double res = 0.0;
+        for (int64_t i = 0; i < nb; ++i) {
+            const size_t masked = i*row;
+            const size_t gather = (nb + i)*row;
+            for (const double e : { nmse(a + masked, a + gather, row), nmse(b + masked, b + gather, row), nmse(a + gather, b + gather, row) }) {
+                res = e >= 0.0 && e <= res ? res : e;
+            }
+        }
+        return res;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, gqa, nb);
+        ggml_set_name(q, "q");
+        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, 1, n_cells);
+        ggml_set_name(k0, "k0");
+        ggml_tensor * v0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, 1, n_cells);
+        ggml_set_name(v0, "v0");
+        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, nb);
+        ggml_set_name(r, "r");
+        ggml_tensor * n_visible = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, nb);
+        ggml_set_name(n_visible, "n_visible");
+
+        ggml_tensor * mask   = ggml_top_k_mask_prefix(ctx, n_visible, r, n_cells);
+        ggml_tensor * masked = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), k, v, mask, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(masked, GGML_PREC_F32);
+
+        ggml_tensor * zeros = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n_top);
+        ggml_set_name(zeros, "zeros");
+        ggml_tensor * gather = ggml_flash_attn_ext_rows(ctx, ggml_reshape_4d(ctx, q, hs, 1, gqa, nb), k, v, zeros, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(gather, GGML_PREC_F32);
+
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_2d(ctx, masked, hs*gqa, nb), ggml_reshape_2d(ctx, gather, hs*gqa, nb), 1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // the last tokens of a full cache: token i sees the cells up to its own
+        std::mt19937 gen(0x6A74);
+        std::vector<int32_t> visible(nb);
+        std::vector<int32_t> rows;
+        std::vector<int32_t> cells(n_cells);
+        for (int64_t i = 0; i < nb; ++i) {
+            visible[i] = n_cells - nb + i + 1;
+            std::iota(cells.begin(), cells.end(), 0);
+            // always its own cell, the rest are random
+            std::swap(cells[0], cells[visible[i] - 1]);
+            for (int64_t j = 1; j < n_top; ++j) {
+                std::swap(cells[j], cells[j + gen() % (visible[i] - j)]);
+            }
+            std::sort(cells.begin(), cells.begin() + n_top);
+            rows.insert(rows.end(), cells.begin(), cells.begin() + n_top);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src || t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "n_visible") == 0) {
+                ggml_backend_tensor_set(t, visible.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "zeros") == 0) {
+                const std::vector<ggml_fp16_t> z(n_top, ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, z.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -1769,6 +1878,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     // 8-row lists shorter than the cache but long enough for the mask opt
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
+    // nemochonk: the cells of its indexer, a list for each token
+    for (int64_t n_cells : { 4096, 16384, 32768, 131072 }) {
+        for (int64_t nb : { 1, 2, 4, 9, 128, 512 }) {
+            if (nb * n_cells <= 512*32768) {
+                test_cases.emplace_back(new test_flash_attn_ext_gather(256, 16, n_cells, 2048, nb));
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 8192, 4608, 8, 4, GGML_TYPE_Q8_0));
     // later queries need K/V blocks that the first ones mask out
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(40, 2, 2, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));

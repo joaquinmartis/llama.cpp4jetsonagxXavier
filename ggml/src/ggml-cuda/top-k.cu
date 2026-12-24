@@ -319,7 +319,62 @@ static void top_k_argsort_cuda(
     }
 }
 
+// sorts the indices of each row in place, with a bitmap of the columns in shared memory
+template<int BLOCK_SIZE>
+static __global__ void top_k_ascending(int * __restrict__ dst, int nwords, int k) {
+    extern __shared__ uint32_t bitmap[];
+    __shared__ int counts[BLOCK_SIZE];
+
+    const int tid = threadIdx.x;
+    int * row_dst = dst + (size_t) blockIdx.x * k;
+
+    for (int i = tid; i < nwords; i += BLOCK_SIZE) {
+        bitmap[i] = 0;
+    }
+    __syncthreads();
+    for (int i = tid; i < k; i += BLOCK_SIZE) {
+        atomicOr(&bitmap[row_dst[i] >> 5], 1u << (row_dst[i] & 31));
+    }
+    __syncthreads();
+
+    // each thread writes the columns of a contiguous part of the bitmap
+    const int words = (nwords + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    const int begin = min(tid * words, nwords);
+    const int end   = min(begin + words, nwords);
+    int count = 0;
+    for (int i = begin; i < end; ++i) {
+        count += __popc(bitmap[i]);
+    }
+    counts[tid] = count;
+    __syncthreads();
+
+    int pos = 0;
+    for (int i = 0; i < tid; ++i) {
+        pos += counts[i];
+    }
+    for (int i = begin; i < end; ++i) {
+        for (uint32_t bits = bitmap[i]; bits != 0; bits &= bits - 1) {
+            row_dst[pos++] = i * 32 + __ffs(bits) - 1;
+        }
+    }
+}
+
+static void ggml_cuda_op_top_k_unordered(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_top_k_unordered(ctx, dst);
+
+    // see ggml_top_k_set_ascending()
+    if (ggml_get_op_params_i32(dst, 0) != 0) {
+        constexpr int BLOCK_SIZE = 256;
+        const int    nwords = (dst->src[0]->ne[0] + 31) / 32;
+        const size_t smem   = nwords * sizeof(uint32_t);
+        GGML_ASSERT(smem + BLOCK_SIZE * sizeof(int) <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+        top_k_ascending<BLOCK_SIZE><<<ggml_nrows(dst), BLOCK_SIZE, smem, ctx.stream()>>>((int *) dst->data, nwords, dst->ne[0]);
+    }
+}
+
+static void ggml_cuda_op_top_k_unordered(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
     int *               dst_d  = (int *) dst->data;

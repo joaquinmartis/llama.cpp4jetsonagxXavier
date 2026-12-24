@@ -10,6 +10,7 @@
 
 #include "ggml-cpp.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <map>
@@ -156,7 +157,7 @@ struct llama_model_loader {
     void convert_tensors();
     void convert_routers();
 
-    size_t size_done = 0;
+    std::atomic<size_t> size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
@@ -283,13 +284,18 @@ struct llama_model_loader {
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 
+    // opens the files again, for load_all_data in another thread: the position of a file is shared by all its users
+    llama_files reopen_files() const;
+
     // Returns false if cancelled by progress_callback
+    // src: the files to read from, nullptr for the ones of the loader. Calls with other files can run at the same time without mmap
     bool load_all_data(
             struct ggml_context * ctx,
             std::vector<ggml_backend_buffer_t> & bufs,
             llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
-            void * progress_callback_user_data);
+            void * progress_callback_user_data,
+            const llama_files * src = nullptr);
 
     std::string ftype_name() const;
 

@@ -5,6 +5,7 @@
 #include "common-context.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -39,9 +40,18 @@ struct ggml_cuda_graph_instance {
 };
 #endif // USE_CUDA_GRAPH
 
+#ifdef USE_CUDA_GRAPH
+// see ggml-ab.h
+inline std::atomic<uint64_t> ggml_cuda_n_captures{0};
+inline std::atomic<uint64_t> ggml_cuda_n_graphs_live{0};
+#endif // USE_CUDA_GRAPH
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
+        if (!instances.empty()) {
+            ggml_cuda_n_graphs_live--;
+        }
         for (cudaGraphExec_t instance : instances) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }

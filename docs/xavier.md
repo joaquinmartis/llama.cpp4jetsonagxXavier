@@ -130,6 +130,145 @@ El kernel FP16 de los expertos no da la misma salida bit a bit. En 25 359 posici
 
 El kernel de los expertos adapta la técnica de teselas FP16 con WMMA del proyecto de Inkling del autor.
 
+## MTP, copia y contexto largo
+
+Estas variables se suman a las de «Variables». Con ellas la pareja de placas genera más rápido y lee hasta 128K tokens. Los pesos no cambian: el archivo se usa como viene, y no hay cuantización de los pesos ni del KV.
+
+A y B tienen que usar binarios del mismo commit. MTP necesita el GGUF que incluye la capa MTP.
+
+### Qué cambia respecto de la lista anterior
+
+En A y en B:
+
+    export GGML_CUDA_VOLTA_MMQ_FP16_MIN=5
+    export GGML_CUDA_VOLTA_MOE_TOKENS=4
+    export GGML_CUDA_EXACT_COLS=4
+    export GGML_CUDA_GRAPH_MAX=8
+
+Solo en A:
+
+    export LLAMA_GRAPH_SLOTS=3
+    export LLAMA_GDN_JOIN=4
+    export LLAMA_PROMPT_SPLIT=400:2,800:0
+    export LLAMA_OUTPUT_SPLIT=49152
+    export LLAMA_LOAD_PARALLEL=1
+    export LLAMA_LAZY_PREFETCH_MIB=816
+    export LLAMA_RESERVE_RELEASE=1
+    export LLAMA_MTP_DEVICE=0
+    export LLAMA_MTP_PROMPT_ROWS=4608
+    export LLAMA_MTP_VOCAB=98304
+    export LLAMA_SPEC_MIN_ACCEPT=0.35
+
+`GGML_CUDA_RESERVE_MIB=256` queda solo en A. En B se quita, porque ocupa memoria que hace falta para el contexto.
+
+Opciones de `llama-server` que se agregan:
+
+    -lzm on --spec-type ngram-copy,draft-mtp --spec-draft-n-max 1 --spec-ngram-copy-steps 8:3 --spec-ngram-copy-rollback
+
+`ggml-rpc-server` escucha solo en el enlace privado entre las placas, y `llama-server` en `127.0.0.1`. El RPC no tiene autenticación: no abrirlo a otra red.
+
+### Valores según el contexto
+
+| Variable u opción | 4K | 128K |
+|---|---|---|
+| `-c` | 4096 | 131072 |
+| `-ub` | 512 | 512 |
+| `LLAMA_OUTPUT_SPLIT` | 49152 con MTP, 65536 sin MTP | 49152 |
+| `LLAMA_MTP_VOCAB` | 98304 | 98304 |
+| `LLAMA_MTP_WINDOW` | sin definir | 8192 |
+| `GGML_CUDA_XAVIER_FATTN_MMA` | sin definir | 1 |
+| `LLAMA_ATTN_GATHER` | 0 | 8192 |
+| `LLAMA_MASK_PREFIX` | sin definir (encendida) | sin definir (encendida) |
+| `LLAMA_MTP_DRAFT_ROWS` | sin definir | sin definir |
+| `LLAMA_MTP_PROMPT_EARLY` | sin definir | sin definir |
+
+### Qué hace cada una
+
+| Variable | Dónde | Por defecto | Qué hace |
+|---|---|---|---|
+| `LLAMA_OUTPUT_SPLIT=N[,M]` | A | apagada | A guarda una copia de las primeras N filas de la matriz de salida y calcula esos logits; B calcula el resto. M vale para 2 a 4 salidas. Mismos pesos y mismos logits. Solo reparte lotes de hasta 16 tokens. |
+| `LLAMA_PROMPT_SPLIT=400:2,800:0` | A | apagada | Corta en dos los prompts de 400 a 799 tokens. `:0` deja los más largos en microlotes de `-ub`. Cuenta los tokens que no están en la caché. |
+| `LLAMA_RS_PLAIN` | A | encendida | Con la copia encendida, un token sin nada pendiente usa el grafo simple. `0` la apaga. Necesita `LLAMA_GRAPH_SLOTS`. |
+| `LLAMA_MTP_VOCAB=N` | A | apagada | El borrador MTP elige entre los primeros N tokens. El modelo principal revisa cada borrador con el vocabulario completo, así que solo cambia la aceptación. |
+| `LLAMA_SPEC_MIN_ACCEPT=0.35` | A | 0, nunca pausa | Pausa MTP cuando la aceptación, medida sobre 64 tokens, baja de ese valor. La cuenta ahora empieza de cero en cada consulta; antes una consulta mala dejaba a la siguiente sin MTP. |
+| `-lzm on` | A | `auto`: solo tablas de más de 4 GiB | La tabla de entrada, 816 MiB, queda en el archivo en lugar de ocupar la RAM de A. Conviene que el archivo esté en NVMe. |
+| `LLAMA_LAZY_ROWS_AHEAD` | A | encendida | Pide juntas las filas de cada lote, en lugar de una lectura por fila. `0` la apaga. |
+| `LLAMA_LAZY_PREFETCH_MIB=816` | A | apagada | Lee por adelantado los primeros N MiB de esa tabla. |
+| `LLAMA_RESERVE_RELEASE=1` | A | apagada | Devuelve lo que queda de `GGML_CUDA_RESERVE_MIB` después de la primera consulta. |
+| `LLAMA_MASK_PREFIX` | A | encendida | Reemplaza la máscara de atención por un número por token. Vale para una sola conversación. `0` vuelve a la máscara. |
+| `LLAMA_ATTN_GATHER=N` | A | apagada | Desde N celdas, la atención lee solo las 2048 que eligió el indexador, sin recorrer el contexto entero. Usa las mismas celdas, pero suma en otro orden: cambian los últimos bits. |
+| `LLAMA_MTP_WINDOW=N` | A | apagada | La capa MTP recuerda una ventana del contexto y no todo, lo que ahorra memoria en B. El modelo principal revisa cada borrador, así que la ventana solo afecta la aceptación. Se ignora si N más el lote no es menor que el contexto. |
+| `LLAMA_MTP_DRAFT_ROWS=N` | A | apagada | B elige solo el borrador MTP con una copia de N filas. Medida y no recomendada: no rindió lo esperado y ocupa unos 200 MiB en B. |
+| `LLAMA_MTP_PROMPT_EARLY` | A | apagada | Lee antes el prompt para MTP. Medida y no recomendada: sube el tiempo al primer token de 1,6 a 2,6 %. |
+| `LLAMA_LOAD_PARALLEL=1` | A | apagada | Carga los tensores de A y de B a la vez. |
+| `GGML_CUDA_XAVIER_FATTN_MMA=1` | A y B | apagada | Usa el kernel de atención con núcleos tensoriales en lotes de 3 o más tokens. Cambia los últimos bits. |
+
+Para pruebas, `--ab-test` en los dos programas agrega `/ab`, que cambia variables sin recargar los pesos. Cada cambio deja unos 40 MiB ocupados en A, por eso no va en uso normal ni en mediciones de memoria.
+
+### Medido
+
+Servidor con la configuración de 128K completa (`-c 131072`, commit 37cf84716), contra la misma pareja sin MTP, copia, salida repartida ni cortes, y con `-c 4096`:
+
+| Prueba | Antes | Ahora | Cambio |
+|---|---:|---:|---:|
+| Primer token, 100 tokens | 760 ms | 756 ms | -0,6 % |
+| Primer token, 512 | 2059 ms | 1873 ms | -9,0 % |
+| Primer token, 2048 | 5100 ms | 4927 ms | -3,4 % |
+| Primer token, 3800 | 8863 ms | 8545 ms | -3,6 % |
+| Generación, chat | 14,50 t/s | 16,34 t/s | +12,7 % |
+| Generación, código | 14,48 t/s | 18,12 t/s | +25,1 % |
+| Generación, resumen | 14,38 t/s | 17,79 t/s | +23,7 % |
+| Generación, agente | 14,39 t/s | 17,56 t/s | +22,0 % |
+| Generación, editar un texto | 14,40 t/s | 24,70 t/s | +71,6 % |
+
+El segundo token tarda más: de 72 a 113 ms con 100 tokens y de 130 a 317 ms con 2048.
+
+Contexto largo, con `-c 131072`, MTP, copia y ventana de 8192 (una corrida por caso; la de 122 182 sin la lista es del commit 51b026083):
+
+| Prompt | Primer token, GATHER=0 | GATHER=8192 | Generación, GATHER=0 | GATHER=8192 |
+|---:|---:|---:|---:|---:|
+| 15 700 | 42,5 s | 42,4 s | 16,85 t/s | 17,95 t/s |
+| 31 700 | 91,7 s | 81,6 s | 16,05 t/s | 17,90 t/s |
+| 122 182 | 550,9 s | 357,2 s | 11,04 t/s | 15,12 t/s |
+
+En todos encontró los dos datos escondidos y respondió la consigna del final. Con el contexto lleno y GATHER=8192 atendió 47 consultas seguidas: cada turno nuevo empieza a responder en 0,6 a 0,7 s, y los mínimos de memoria disponible fueron 1644 MiB en A y 964 en B.
+
+`llama-bench -r 6`, sin especulación, en t/s:
+
+| | pp100 | pp512 | pp2048 | pp3800 | tg128 |
+|---|---:|---:|---:|---:|---:|
+| Sin `LLAMA_OUTPUT_SPLIT` | 146,6 | 271,8 | 423,8 | 449,0 | 14,92 |
+| `LLAMA_OUTPUT_SPLIT=49152`, cortes `800:0` | 148,4 | 290,8 | 425,7 | 448,3 | 15,52 |
+
+Calidad en 5 textos de 32K, 18 900 posiciones pareadas contra las dos opciones apagadas, con el modelo sin MTP:
+
+| Opción | Perplejidad | IC 95 % | Mismo primer candidato |
+|---|---:|---:|---:|
+| `GGML_CUDA_XAVIER_FATTN_MMA=1` | -0,02 % | -0,11 a +0,06 % | 99,06 % |
+| `LLAMA_ATTN_GATHER=8192` | -0,04 % | -0,10 a +0,02 % | 99,30 % |
+
+Se midió cada una por separado, entre las posiciones 2048 y 32768. No hay medida de perplejidad con las dos juntas ni más allá de 32768. Sin ninguna de las dos, 21 de 24 textos cortos salen iguales a los de la configuración anterior.
+
+### Límites conocidos
+
+- **`LLAMA_ATTN_GATHER` antes de 37cf84716 está roto en Xavier**: el modelo solo veía las primeras 2048 celdas y perdía el final del prompt. No usarla con binarios anteriores.
+- **MTP y la copia pueden cambiar el texto en contextos largos.** Es redondeo que depende de cuántos tokens van en el lote; las celdas elegidas son las mismas en los casos revisados. En la PC, con un modelo chico de pesos al azar y el kernel de atención de Xavier forzado, con prompts de 6000 y 12000 tokens y sus continuaciones, salieron iguales 10 de 12 textos sin `LLAMA_ATTN_GATHER` y 3 de 12 con ella. La diferencia media de logprob fue 0,02 y 0,05; cambiar `-ub` de 512 a 384 da 0,07. Parte viene del reparto de la suma en la atención por lista; el resto no se identificó. No se contaron textos iguales en Xavier con prompts largos.
+- **Una sola conversación.** La máscara reducida, la ventana de MTP y los puntos de control están probados con una secuencia.
+- **Memoria.** Con 128K, B es la placa con menos margen: llegó a 900 MiB disponibles en uso normal. Antes de cargar hay que soltar la caché de archivos del sistema: con ella ocupada, una carga se quedó sin memoria. Mantener `--cache-ram 0`.
+- **El primer token a 128K tarda unos 6 minutos** si el prompt no está en la caché (9 con `LLAMA_ATTN_GATHER=0`).
+- **`LLAMA_OUTPUT_SPLIT` antes de cc716bba7** baja el prefill de `llama-bench` (254 contra 449 t/s en pp3800), porque pide una salida en cada lote. Está corregido.
+- **Alimentación.** Una placa se apagó de golpe leyendo 125K tokens, con la GPU al 99 % y a 63,5 °C. La causa no está probada; se sospecha de la fuente. Una lectura larga exige más tiempo seguido de GPU que el uso normal.
+
+### Comprobar la atención sin cargar el modelo
+
+    test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT -p 'gather,'
+
+Compara, token por token, la atención por lista con la atención con máscara sobre las mismas celdas, de 4096 a 131072. Tienen que salir 23 casos `OK` y ninguno `not supported`.
+
+### Volver atrás
+
+Quitar `--spec-type` y las variables `LLAMA_MTP_*`, `LLAMA_SPEC_MIN_ACCEPT`, `LLAMA_OUTPUT_SPLIT`, `LLAMA_PROMPT_SPLIT`, `LLAMA_ATTN_GATHER` y `GGML_CUDA_XAVIER_FATTN_MMA`; poner `LLAMA_MASK_PREFIX=0`, `LLAMA_RS_PLAIN=0`, `LLAMA_LAZY_ROWS_AHEAD=0` y quitar `-lzm on`.
+
 ## Volver atrás
 
 Sin `GGML_CUDA_VOLTA_MXFP4_SHORT`, `GGML_CUDA_BF16_AS_F32`, `LLAMA_GRAPH_SLOTS`, `LLAMA_HC_STEP`, `LLAMA_ROUTER_BF16` y `LLAMA_GDN_JOIN`. Sin `LLAMA_DENSE_TYPE` ni `LLAMA_SPLIT_PACK`, `GGML_CUDA_GDN_THREAD_COLS`, `GGML_CUDA_VOLTA_MMQ_FP16_END` y `GGML_CUDA_PAD_VEC4`; `-cpt 4`, `GGML_RPC_OVERLAP=0` y `GGML_CUDA_ASYNC_ENCODE=0`, `GGML_CUDA_VOLTA_MMQ_FP16=0`, `GGML_CUDA_VOLTA_MMQ_FP16_MIN=0`, sin `GGML_CUDA_XAVIER_Q8_0_ROUTES`, `GGML_CUDA_VOLTA_MXFP4_TAIL=0`, `GGML_CUDA_VOLTA_MXFP4_LOAD=0` y `GGML_CUDA_LAUNCH_QUEUE_OPS=0`, o no definirlas. `GGML_RPC_PREFETCH=0` en A y `GGML_RPC_GRAPH_UID=0` en B apagan los cambios de RPC que vienen encendidos.

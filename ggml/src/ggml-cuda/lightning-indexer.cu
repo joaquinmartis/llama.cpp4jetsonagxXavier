@@ -19,6 +19,14 @@
 #endif
 
 
+// m_base: a row of the mask, or the number of visible keys of the token if m_count
+static __device__ __forceinline__ float lightning_indexer_mask(const half * m_base, bool m_count, int i_kv) {
+    if (m_count) {
+        return i_kv < *(const int32_t *) m_base ? 0.0f : -INFINITY;
+    }
+    return __half2float(m_base[i_kv]);
+}
+
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
@@ -28,7 +36,7 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, bool m_count
     ) {
     GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
     constexpr int MMA_DIM = 16;
@@ -181,7 +189,7 @@ static __global__ void lightning_indexer_kernel_mma(
         if (i_kv < n_kv) {
             const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = score_shared[i_kv_local] + lightning_indexer_mask(m_base, m_count, i_kv);
         }
     }
 }
@@ -199,7 +207,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, bool m_count
     ) {
 
     GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
@@ -328,7 +336,7 @@ static __global__ void lightning_indexer_kernel_vec(
         if (i_kv < n_kv) {
             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = dst_shared[tid] + lightning_indexer_mask(m_base, m_count, i_kv);
         }
     }
 }
@@ -346,7 +354,7 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, bool m_count
     ) {
 
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
@@ -487,7 +495,7 @@ static __global__ void lightning_indexer_kernel_tile(
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = score[j] + lightning_indexer_mask(m_base, m_count, i_kv);
         }
     }
 }
@@ -503,7 +511,7 @@ static __global__ void lightning_indexer_kernel_tile(
             nbk1, nbk2, nbk3,                                                               \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3                                                                            \
+            nem3, m->type == GGML_TYPE_I32                                                  \
         );                                                                                  \
     } else
 
@@ -516,7 +524,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)

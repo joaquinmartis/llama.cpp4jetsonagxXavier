@@ -39,7 +39,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                 uint32_t   n_window) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -69,9 +70,30 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()),
+    n_window(n_window) {
+    GGML_ASSERT(n_window == 0 || n_seq_max == 1);
+}
+
+void llama_memory_hybrid_idx::window_make_room(uint32_t n_tokens) {
+    auto * mem_attn = get_mem_attn();
+    if (n_window == 0 || mem_attn->get_cells(0).get_used() + n_tokens <= mem_attn->get_size()) {
+        return;
+    }
+    // the recurrent cache cannot forget the start of a sequence, and it does not need to: its state does not grow
+    const llama_pos pos_keep = mem_attn->seq_pos_max(0) + 1 - (llama_pos) n_window;
+    if (pos_keep > mem_attn->seq_pos_min(0)) {
+        mem_attn->seq_rm(0, -1, pos_keep);
+        if (mem_idx) {
+            mem_idx->seq_rm(0, -1, pos_keep);
+            mem_idx_stale_set(0, 0);
+        }
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    window_make_room(balloc.get_n_tokens());
+
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     do {
         balloc.split_reset();

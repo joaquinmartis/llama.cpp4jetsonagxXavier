@@ -15,6 +15,7 @@ struct llama_cparams {
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
+    bool     rs_plain = false; // [TAG_RS_PLAIN] rs_replay: one token and nothing to replay, build the delta-net as without rollback
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation
@@ -65,6 +66,10 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+
+    bool     mask_prefix = true; // LLAMA_MASK_PREFIX=0: always the KQ mask, see llama_kv_cache_context::is_causal_prefix()
+    uint32_t attn_gather = 0;    // LLAMA_ATTN_GATHER=N: from N cells, the attention reads only the cells of the indexer. 0: off
+    uint32_t kv_window   = 0;    // LLAMA_MTP_WINDOW=N: a MTP context keeps at least the last N tokens instead of all of them. 0: off
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

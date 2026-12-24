@@ -391,6 +391,8 @@ struct gdn_thread_cols {
     int tokens = 24;
 };
 
+std::atomic<uint64_t> ggml_cuda_n_gdn_cols{0};
+
 static gdn_thread_cols gdn_get_thread_cols() {
     gdn_thread_cols r;
     const char * env = getenv("GGML_CUDA_GDN_THREAD_COLS");
@@ -620,6 +622,7 @@ static void launch_gated_delta_net(
             const auto kernel = tc.cols == 4 ? gated_delta_net_cols_cuda<4> : gated_delta_net_cols_cuda<2>;
             const ggml_cuda_kernel_launch_params params =
                 ggml_cuda_kernel_launch_params(dim3(H, n_seqs, 128/(16*tc.cols)), dim3(32, 4, 1), 0, stream);
+            ggml_cuda_n_gdn_cols.fetch_add(1, std::memory_order_relaxed);
             ggml_cuda_kernel_launch(kernel, params, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
                 sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, skip_zeros);
             return;

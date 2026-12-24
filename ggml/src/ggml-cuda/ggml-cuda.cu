@@ -62,6 +62,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-ab.h"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -1138,31 +1139,90 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// [TAG_CUDA_CONTEXT_POOL] never freed: the destructors of the process run after the ones of the CUDA runtime
+struct ggml_cuda_context_pool {
+    std::mutex                         mutex;
+    std::vector<cudaStream_t>          streams[GGML_CUDA_MAX_DEVICES];
+    std::vector<ggml_cuda_blas_handle> blas[GGML_CUDA_MAX_DEVICES];
+};
+
+static ggml_cuda_context_pool & ggml_cuda_get_context_pool() {
+    static ggml_cuda_context_pool * pool = new ggml_cuda_context_pool;
+    return *pool;
+}
+
+cudaStream_t ggml_cuda_stream_take(int device) {
+    auto & pool = ggml_cuda_get_context_pool();
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        auto & streams = pool.streams[device];
+        if (!streams.empty()) {
+            cudaStream_t stream = streams.back();
+            streams.pop_back();
+            return stream;
+        }
+    }
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    return stream;
+}
+
+void ggml_cuda_stream_give(int device, cudaStream_t stream) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    auto & pool = ggml_cuda_get_context_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.streams[device].push_back(stream);
+}
+
+ggml_cuda_blas_handle ggml_cuda_blas_take(int device) {
+    auto & pool = ggml_cuda_get_context_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    ggml_cuda_blas_handle blas;
+    if (!pool.blas[device].empty()) {
+        blas = pool.blas[device].back();
+        pool.blas[device].pop_back();
+    }
+    return blas;
+}
+
+void ggml_cuda_blas_give(int device, const ggml_cuda_blas_handle & blas) {
+    auto & pool = ggml_cuda_get_context_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.blas[device].push_back(blas);
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    ggml_cuda_set_device(device);
+    for (cudaStream_t launch_stream : launch_streams) {
+        if (launch_stream != nullptr) {
+            ggml_cuda_stream_give(device, launch_stream);
+        }
+    }
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (streams[i][j] != nullptr) {
+                ggml_cuda_set_device(i);
+                ggml_cuda_stream_give(i, streams[i][j]);
+            }
+        }
+    }
+    ggml_cuda_set_device(device);
+#ifdef USE_CUDA_GRAPH
+    cuda_graphs.clear(); // nothing runs now
+#endif // USE_CUDA_GRAPH
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
     if (launch_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(launch_event));
     }
-    for (cudaStream_t launch_stream : launch_streams) {
-        if (launch_stream != nullptr) {
-            CUDA_CHECK(cudaStreamDestroy(launch_stream));
-        }
-    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
-            if (streams[i][j] != nullptr) {
-                CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
-            }
             if (cublas_handles[i][j] != nullptr) {
-                CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
-            }
-            if (cublas_workspaces[i][j] != nullptr) {
-                CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+                ggml_cuda_blas_give(i, { cublas_handles[i][j], cublas_workspaces[i][j], cublas_workspace_sizes[i] });
             }
         }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
@@ -3121,6 +3181,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    const bool        was_captured = graph != nullptr && !graph->instances.empty();
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -3272,7 +3333,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (queue_ops > 0 && queue_n_ops++ >= queue_ops && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     cudaStream_t & next = cuda_ctx->launch_streams[queue_n_sets++ % cuda_ctx->n_launch_streams];
                     if (next == nullptr) {
-                        CUDA_CHECK(cudaStreamCreateWithFlags(&next, cudaStreamNonBlocking));
+                        next = ggml_cuda_stream_take(cuda_ctx->device);
                     }
                     cuda_ctx->launch_stream_set(next);
                     queue_n_ops = 1;
@@ -3335,6 +3396,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            ggml_cuda_n_captures++;
+            if (!was_captured) {
+                ggml_cuda_n_graphs_live++;
+            }
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -4543,7 +4608,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_SUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguously_allocated(op->src[0]);
         case GGML_OP_TOP_K:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT_MAX;
+            // the order needs a bit of shared memory for each column
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= (ggml_get_op_params_i32(op, 0) != 0 ? 8*32*1024 : INT_MAX);
         case GGML_OP_ARGSORT:
             if (op->src[0]->type != GGML_TYPE_F32) {
                 return false;
@@ -4802,8 +4868,21 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// [TAG_AB]
+static void ggml_backend_cuda_ab_counts(ggml_ab_counts * counts) {
+    *counts = {};
+#ifdef USE_CUDA_GRAPH
+    counts->captures = ggml_cuda_n_captures;
+    counts->live     = ggml_cuda_n_graphs_live;
+#endif // USE_CUDA_GRAPH
+    counts->gdn_cols = ggml_cuda_n_gdn_cols;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_ab_counts") == 0) {
+        return (void *)ggml_backend_cuda_ab_counts;
+    }
     if (strcmp(name, "ggml_backend_cuda_release_reserve") == 0) {
         return (void *)ggml_backend_cuda_release_reserve;
     }

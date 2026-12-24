@@ -595,17 +595,20 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
 
     const int64_t n_seqs = ubatch->n_seqs;
 
-    int32_t * reps = (int32_t *) rep_n->data;
+    int32_t * reps = rep_n ? (int32_t *) rep_n->data : nullptr;
     int32_t * cols = (int32_t *) rep_cols->data;
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
+    GGML_ASSERT(!rep_n || ggml_backend_buffer_is_host(rep_n->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep*n_rep_stride;
+        GGML_ASSERT(reps || n_rep == 0);
+        if (reps) {
+            reps[s] = n_rep*n_rep_stride;
+        }
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -1631,6 +1634,8 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    split_output  = false;
+    t_logits_ids  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1811,6 +1816,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    split_output     (params.split_output),
+    draft_rows       (params.draft_rows),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -4367,9 +4374,12 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->rep_cols_r = win(n_conv_r);
         inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
 
-        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
-        ggml_set_input(inp->rep_n);
-        ggml_set_name(inp->rep_n, "rs_rep_n");
+        // no node reads it with rs_plain
+        if (!cparams.rs_plain) {
+            inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+            ggml_set_input(inp->rep_n);
+            ggml_set_name(inp->rep_n, "rs_rep_n");
+        }
     }
 
     return inp;
@@ -4892,7 +4902,7 @@ void llm_graph_context::build_sampling() const {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ res->t_logits_ids,
             };
 
             assert(sampler->iface->backend_apply);

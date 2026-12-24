@@ -17,6 +17,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "ggml-ab.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -1283,6 +1284,245 @@ private:
         mctx = nullptr;
     }
 
+    //
+    // [TAG_AB] A/B tests: change variables and create the context again, the model stays loaded
+    //
+
+    common_params                ab_params; // of the start
+    std::unique_ptr<ggml_ab_env> ab_env;
+    bool                         ab_reload = false;
+
+    struct ab_config {
+        ggml_ab_values vars_a;
+        ggml_ab_values vars_b;   // of the RPC servers
+        int32_t        n_ubatch = 0;
+        bool           spec     = true;
+    };
+
+    static std::vector<ggml_backend_reg_t> ab_regs(const char * proc) {
+        std::vector<ggml_backend_reg_t> res;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_get(i));
+            if (reg && std::find(res.begin(), res.end(), reg) == res.end() && ggml_backend_reg_get_proc_address(reg, proc)) {
+                res.push_back(reg);
+            }
+        }
+        return res;
+    }
+
+    static ggml_ab_counts ab_counts() {
+        ggml_ab_counts counts;
+        for (ggml_backend_reg_t reg : ab_regs("ggml_backend_ab_counts")) {
+            ((ggml_backend_ab_counts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ab_counts"))(&counts);
+        }
+        return counts;
+    }
+
+    static std::vector<ggml_ab_rpc_info> ab_rpc(const ggml_ab_values * values) {
+        std::vector<ggml_ab_rpc_info> res;
+        std::set<std::string> endpoints;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            // the description of the devices of a RPC server is its endpoint
+            const char * endpoint = ggml_backend_dev_description(dev);
+            if (!reg || !ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_ab") || !endpoints.insert(endpoint).second) {
+                continue;
+            }
+            res.emplace_back();
+            ((ggml_backend_rpc_ab_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_ab"))(endpoint, values, &res.back());
+        }
+        return res;
+    }
+
+    static json ab_vars_to_json(const ggml_ab_values & values) {
+        json res = json::object();
+        for (const auto & [name, value] : values) {
+            res[name] = value;
+        }
+        return res;
+    }
+
+    static json ab_counts_to_json(const ggml_ab_counts & counts) {
+        return json {
+            { "captures", counts.captures },
+            { "live",     counts.live     },
+            { "gdn_cols", counts.gdn_cols },
+        };
+    }
+
+    // the counters go up from the start of each process, "live" is the number of graphs that are captured now
+    json ab_state() {
+        json rpc = json::array();
+        for (const auto & info : ab_rpc(nullptr)) {
+            ggml_ab_values values;
+            ggml_ab_from_text(info.env, values);
+            rpc.push_back(json {
+                { "enabled", info.status == GGML_AB_OK     },
+                { "vars",    ab_vars_to_json(values)       },
+                { "counts",  ab_counts_to_json(info.after) },
+            });
+        }
+        return json {
+            { "a",        json { { "vars", ab_vars_to_json(ggml_ab_env::get(false)) }, { "counts", ab_counts_to_json(ab_counts()) } } },
+            { "rpc",      rpc },
+            { "n_ubatch", llama_n_ubatch(ctx_tgt) },
+            { "spec",     spec != nullptr },
+        };
+    }
+
+    // error message, empty if the request is valid. Nothing was changed if it is not
+    static std::string ab_parse(const json & data, ab_config & config) {
+        if (!data.is_object()) {
+            return "the body must be an object";
+        }
+        const auto add = [](const json & vars, ggml_ab_values & values, bool only_rpc) -> std::string {
+            if (!vars.is_object()) {
+                return "the variables must be an object";
+            }
+            for (const auto & [name, value] : vars.items()) {
+                if (!value.is_string()) {
+                    return "the value of a variable must be a string";
+                }
+                values.emplace_back(name, value.get<std::string>());
+            }
+            return ggml_ab_check(values, only_rpc);
+        };
+        for (const auto & [key, value] : data.items()) {
+            std::string error;
+            if (key == "vars") {
+                error = add(value, config.vars_a, true);
+                if (error.empty()) {
+                    error = add(value, config.vars_b, true);
+                }
+            } else if (key == "vars_a") {
+                error = add(value, config.vars_a, false);
+            } else if (key == "vars_b") {
+                error = add(value, config.vars_b, true);
+            } else if (key == "n_ubatch") {
+                if (!value.is_number_integer() || value.get<int64_t>() < 1 || value.get<int64_t>() > 4096) {
+                    return "n_ubatch must be 1 to 4096";
+                }
+                config.n_ubatch = value.get<int32_t>();
+            } else if (key == "spec") {
+                if (!value.is_boolean()) {
+                    return "spec must be a boolean";
+                }
+                config.spec = value.get<bool>();
+            } else {
+                return "unknown field: " + key;
+            }
+            if (!error.empty()) {
+                return error;
+            }
+        }
+        // the same variable two times would depend on the order
+        for (auto * values : { &config.vars_a, &config.vars_b }) {
+            std::set<std::string> names;
+            for (const auto & item : *values) {
+                if (!names.insert(item.first).second) {
+                    return "variable set two times: " + item.first;
+                }
+            }
+        }
+        return "";
+    }
+
+    // all slots must be idle. The weights stay in the devices, everything else is created again
+    bool ab_apply(const ab_config & config, json & info) {
+        const ggml_ab_counts before = ab_counts();
+
+        if (ctx_tgt) { // null if the last change failed
+            llama_synchronize(ctx_tgt);
+        }
+        spec.reset();
+        spec_init.reset();
+        ctx_dft   = nullptr;
+        model_dft = nullptr;
+        slots.clear();
+        prompt_cache.reset();
+        ctx_tgt = nullptr;
+
+        common_params params = ab_params;
+        params.model_reuse = llama_init->release_model();
+        llama_init.reset();
+
+        // no backend of this process has threads now
+        const ggml_ab_counts after = ab_counts();
+        const auto           infos = ab_rpc(&config.vars_b);
+        ab_env->set(config.vars_a);
+
+        bool ok = true;
+        json rpc = json::array();
+        for (const auto & r : infos) {
+            ok = ok && r.status == GGML_AB_OK;
+            rpc.push_back(json {
+                { "status", r.status                    },
+                { "before", ab_counts_to_json(r.before) },
+                { "after",  ab_counts_to_json(r.after)  },
+            });
+        }
+        info = json {
+            { "a",   json { { "before", ab_counts_to_json(before) }, { "after", ab_counts_to_json(after) } } },
+            { "rpc", rpc },
+        };
+
+        if (config.n_ubatch > 0) {
+            params.n_ubatch = config.n_ubatch;
+            params.n_batch  = std::max(params.n_batch, params.n_ubatch);
+        }
+        if (!config.spec) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+        }
+
+        ab_reload = true;
+        ok = load_model(params) && ok;
+        ab_reload = false;
+
+        return ok;
+    }
+
+    void handle_ab(server_task & task) {
+        auto res = std::make_unique<server_task_result_ab>();
+        res->id = task.id;
+
+        if (task.ab.is_null()) {
+            res->data = ab_state();
+            queue_results.send(std::move(res));
+            return;
+        }
+
+        ab_config config;
+        const std::string error = ab_parse(task.ab, config);
+        if (!error.empty()) {
+            send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+        for (const auto & info : ab_rpc(nullptr)) {
+            if (info.status != GGML_AB_OK) {
+                send_error(task, "a RPC server was not started with --ab-test, nothing was changed", ERROR_TYPE_NOT_SUPPORTED);
+                return;
+            }
+        }
+
+        const int64_t t_start = ggml_time_us();
+        json info;
+        if (!ab_apply(config, info)) {
+            SRV_ERR("%s", "A/B test: failed to create the context, going back to the configuration of the start\n");
+            json unused;
+            if (!ab_apply(ab_config(), unused)) {
+                GGML_ABORT("failed to create the context of the start");
+            }
+            send_error(task, "failed to create the context, the server has the configuration of the start again", ERROR_TYPE_SERVER);
+            return;
+        }
+        res->data = ab_state();
+        res->data["drop"] = info;
+        res->data["ms"]   = (ggml_time_us() - t_start)/1000.0;
+        SRV_INF("A/B test: new context in %.0f ms\n", (ggml_time_us() - t_start)/1000.0);
+        queue_results.send(std::move(res));
+    }
+
     void handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
         if (new_state) {
@@ -1340,7 +1580,12 @@ private:
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
 
-        const bool is_resume = sleeping;
+        const bool is_resume = sleeping || ab_reload;
+
+        if (params.ab_test && !is_resume) {
+            ab_params = params; // before the changes below
+            ab_env    = std::make_unique<ggml_ab_env>();
+        }
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -4087,6 +4332,15 @@ private:
                     res->id = task.id;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_AB:
+                {
+                    if (std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); })) {
+                        // the caller has to wait for its own requests
+                        send_error(task, "a request is running, nothing was changed", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    handle_ab(task);
+                } break;
         }
 
         return true;
@@ -5245,7 +5499,7 @@ private:
                         while (pos < n_end && !is_user_break(pos)) {
                             pos++;
                         }
-                        n_part = slot.prompt_split.next(pos - n_past, n_ubatch);
+                        n_part = slot.prompt_split.next(pos - n_past, n_ubatch, slot.task->n_tokens() - n_past);
                         if (n_part > 0) {
                             n_batch_slot = std::min(n_batch_slot, batch.size() + n_part);
                         }
@@ -7772,6 +8026,52 @@ void server_routes::init_routes() {
         res->ok(result->to_json());
         return res;
     };
+
+    // [TAG_AB]
+    const auto handle_ab = [this](const server_http_req & req, bool change) {
+        auto res = create_response();
+        if (!params.ab_test) {
+            res->error(format_error_response("This server does not support A/B tests. Start it with `--ab-test`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        for (const auto & [key, value] : req.headers) {
+            std::string name = key;
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (name == "origin") {
+                res->error(format_error_response("not available for web pages", ERROR_TYPE_PERMISSION));
+                return res;
+            }
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_AB);
+            task.id = rd.get_new_id();
+            if (change) {
+                task.ab = json::parse(req.body);
+                if (!task.ab.is_object()) {
+                    res->error(format_error_response("Request body must be an object", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            // connection was closed
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+    this->get_ab  = [handle_ab](const server_http_req & req) { return handle_ab(req, false); };
+    this->post_ab = [handle_ab](const server_http_req & req) { return handle_ab(req, true); };
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {

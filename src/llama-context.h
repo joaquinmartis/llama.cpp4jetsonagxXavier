@@ -19,6 +19,8 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+struct llama_output_split;
+struct llama_output_rows;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -172,6 +174,7 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     void set_embeddings_nextn_dev_extra(uint32_t n_rows) { h_nextn_extra = n_rows; }
     bool set_embeddings_nextn_row0(int32_t row0);
+    int32_t get_h_nextn_last_row() const;
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
@@ -225,6 +228,10 @@ struct llama_context {
     uint64_t state_seq_snapshot         (int i_buf, llama_seq_id seq_id, llama_state_seq_flags flags);
     bool     state_seq_snapshot_restore (uint64_t id, llama_seq_id seq_id, llama_state_seq_flags flags);
     bool     state_seq_snapshot_prefetch(uint64_t id, size_t max_size);
+
+    // with --lazy-mode on: ask for the rows of tok_embd of the whole batch at once, the graph would wait for one page after another.
+    // LLAMA_LAZY_ROWS_AHEAD=0: do not
+    void prefetch_embd_rows(const llama_batch_ext & batch) const;
     size_t   state_seq_snapshot_get_data(uint64_t id, uint8_t * dst, size_t size);
 
     bool state_load_file(
@@ -493,7 +500,19 @@ private:
         llm_graph_result *                  gf_res_prev_active = nullptr;
     };
     std::vector<graph_slot> graph_slots;
+
+    // [TAG_RS_PLAIN] a token without a draft before it, the usual one when the drafts are rare, does not need the graph that replays and
+    // keeps the pending tokens. The graph that needs it for one token goes to the last slot. LLAMA_RS_PLAIN=0: always the same graph
+    bool rs_plain = false;
+    bool rs_plain_ubatch(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) const;
+
     size_t                  graph_slot_cur = 0;
+
+    // [TAG_OUTPUT_SPLIT] nullptr if the output device computes all the logits
+    std::unique_ptr<llama_output_split> output_split;
+
+    // [TAG_MTP_DRAFT_ROWS] nullptr if the drafts use the whole output matrix. kept until the graphs that use it are gone
+    std::shared_ptr<llama_output_rows> mtp_draft_rows;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
@@ -603,6 +622,17 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // the rows of the last ubatches, oldest first: a reader of the older ones does not wait for the newest
+    struct h_nextn_write {
+        ggml_backend_event_ptr event;
+        int64_t                row0   = 0;
+        int64_t                n_rows = 0;
+    };
+    static constexpr size_t H_NEXTN_WRITES_MAX = 4;
+    std::vector<h_nextn_write> h_nextn_writes;
+    void record_h_nextn_write(const llama_ubatch & ubatch);
+    void sync_h_nextn_rows(const std::function<bool(int64_t row0, int64_t n_rows)> & uses);
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

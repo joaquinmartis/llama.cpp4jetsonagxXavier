@@ -1741,9 +1741,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    common_fit_apply(params, mparams, cparams);
-
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = params.model_reuse;
+    params.model_reuse = nullptr;
+    if (model == NULL) {
+        common_fit_apply(params, mparams, cparams);
+        model = common_model_load(params.model.get_paths(), mparams);
+    }
     if (model == NULL) {
         return;
     }
@@ -1871,6 +1874,11 @@ llama_model * common_init_result::model() {
 
 llama_context * common_init_result::context() {
     return pimpl->context.get();
+}
+
+llama_model * common_init_result::release_model() {
+    pimpl->context.reset();
+    return pimpl->model.release();
 }
 
 common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
@@ -2689,7 +2697,7 @@ common_prompt_split::common_prompt_split() {
         int n_tokens = 0;
         int n_parts  = 0;
         char rest    = 0;
-        if (sscanf(item.c_str(), "%d:%d%c", &n_tokens, &n_parts, &rest) != 2 || n_tokens < 1 || n_parts < 1 ||
+        if (sscanf(item.c_str(), "%d:%d%c", &n_tokens, &n_parts, &rest) != 2 || n_tokens < 1 || n_parts < 0 ||
                 (!table.empty() && n_tokens <= table.back().first)) {
             LOG_WRN("%s: bad value of LLAMA_PROMPT_SPLIT, it is not used\n", __func__);
             table.clear();
@@ -2712,27 +2720,44 @@ void common_prompt_split::reset() {
     size   = 0;
     n_plan = 0;
     n_max  = 0;
+    first  = true;
+    plain  = false;
 }
 
-int32_t common_prompt_split::next(int32_t n_left, int32_t n_ubatch) {
-    if (table.empty() || n_left <= 0) {
-        return n_left;
+int32_t common_prompt_split::find_parts(int32_t n_tokens) const {
+    int32_t res = 1;
+    for (const auto & [n_min, parts] : table) {
+        if (n_tokens >= n_min) {
+            res = parts;
+        }
+    }
+    return res;
+}
+
+int32_t common_prompt_split::next(int32_t n_left, int32_t n_ubatch, int32_t n_prompt) {
+    if (table.empty()) {
+        return 0;
+    }
+    // only once: the rest of a long prompt is shorter, but it must not go back to the table
+    if (first) {
+        first = false;
+        plain = find_parts(n_prompt) == 0;
+    }
+    if (plain || n_left <= 0) {
+        return 0;
     }
     if (n_left != n_plan) {
         int32_t n_parts = 1;
         // after a part that is not smaller nobody waits for this one, and more parts only add their fixed cost
         if (n_left > n_max) {
-            for (const auto & [n_tokens, parts] : table) {
-                if (n_left >= n_tokens) {
-                    n_parts = parts;
-                }
-            }
+            n_parts = find_parts(n_left);
         }
         n_part = std::max(n_parts, (n_left + n_ubatch - 1)/n_ubatch);
-        size   = (n_left + n_part - 1)/n_part;
+        size   = n_parts == 0 ? n_ubatch : (n_left + n_part - 1)/n_part;
+        equal  = n_parts != 0;
     }
     int32_t res = std::min(size, n_left);
-    if (taper < 1.0f) {
+    if (taper < 1.0f && equal) {
         // never under the size of equal parts, so the next ones always fit in n_ubatch
         float sum = 0.0f;
         for (int32_t i = 0; i < n_part; ++i) {

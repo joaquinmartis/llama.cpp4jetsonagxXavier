@@ -1,6 +1,12 @@
 #include "common-context.cuh"
 #include "ggml.h"
 
+#include <atomic>
+#include <cstdint>
+
+// operations with the kernel of GGML_CUDA_GDN_THREAD_COLS, see ggml-ab.h
+extern std::atomic<uint64_t> ggml_cuda_n_gdn_cols;
+
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
 struct ggml_cuda_gated_delta_net_fused_cache {
     float * data;        // rollback slot 0

@@ -2064,6 +2064,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // LLAMA_MTP_PROMPT_STEP=N: evaluate N tokens before each token of the target, without drafts until all are done. 0: all of them at once
     int32_t                   prompt_step  = 0;
     int32_t                   row0         = 0; // device row of the first token of the next target batch
+    // LLAMA_MTP_PROMPT_EARLY=N: after the last batch of the prompt, evaluate the tokens of the batches before it while the last device still
+    // computes it, the other devices have nothing to do. With N > 1, if N tokens or more are left, the next token has no draft and they are
+    // evaluated during it. 0: disabled
+    int32_t                   prompt_early = 0;
+    bool                      late_hidden  = false; // the next token of the target has no draft for this
+
+    void prompt_flush_early(const common_batch & batch_in) {
+        if (prompt_early <= 0 || late.empty() || !batch_in.tokens.back().output) {
+            return;
+        }
+        const bool hidden = late_hidden && batch_in.size() == 1;
+        late_hidden = false;
+        const int32_t row_last = llama_get_embeddings_nextn_last_row(params.ctx_tgt);
+        const auto it = std::find_if(late.begin(), late.end(), [&](const prompt_token & t) { return t.row == row_last; });
+        if (it == late.end()) {
+            return;
+        }
+        // a short batch ends soon, the first token must not wait. The prompt costs the draft layer 1/20 of what it costs the last device
+        const size_t n_max_early = hidden ? SIZE_MAX : 8*(size_t) (late.end() - it);
+        const size_t n_eval      = std::min((size_t) (it - late.begin()), n_max_early);
+        if (n_eval == 0 || !flush_prompt(n_eval) || late.size() != 1 || !state_requests.empty()) {
+            return;
+        }
+        // the token of the target goes with the draft
+        deferred.push_back({ late[0].id, late[0].pos, prompt_h0 });
+        llama_get_embeddings_nextn_rows(params.ctx_tgt, late[0].row, 1, pending_h[0].data());
+        late.clear();
+        set_row0(0);
+    }
 
     struct state_request {
         llama_pos pos; // position after the last token of the state
@@ -2189,6 +2218,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_accepted = 0;
         int n_pause    = 0; // tokens left without drafts
         int n_next     = N_PAUSE_MIN;
+
+        void reset() {
+            n_window   = N_WINDOW;
+            n_draft    = 0;
+            n_accepted = 0;
+            n_pause    = 0;
+            n_next     = N_PAUSE_MIN;
+        }
 
         // returns true if a pause starts
         bool update(int n_draft_cur, int n_accepted_cur) {
@@ -2375,6 +2412,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 n_rows_extra = std::max(atoi(env), 0);
                 const char * env_step = getenv("LLAMA_MTP_PROMPT_STEP");
                 prompt_step = env_step ? std::max(atoi(env_step), 0) : 0;
+                const char * env_early = getenv("LLAMA_MTP_PROMPT_EARLY");
+                prompt_early = env_early && prompt_step == 0 ? std::max(atoi(env_early), 0) : 0;
                 llama_set_embeddings_nextn_dev_extra(ctx_tgt, n_rows_extra);
             }
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2417,8 +2456,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
         last.id = LLAMA_TOKEN_NULL;
+        late_hidden = false;
         gate_pos[seq_id]   = -1;
         gate_draft[seq_id] = 0;
+        gate.reset(); // the acceptance depends on the text: a request does not start with the pause or the counts of the last one
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2460,6 +2501,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t row_next = std::max(row_beg + n_tokens, n_batch_tgt + n_seq_rows());
             if (row_next + n_batch_tgt <= n_batch_tgt + n_seq_rows() + n_rows_extra) {
                 set_row0(row_next);
+                prompt_flush_early(batch_in);
                 return true;
             }
             return flush_prompt();
@@ -2645,6 +2687,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         if (!late.empty()) {
             prompt_trim(dparams[0].pos0);
+            if (prompt_early > 1 && late.size() >= (size_t) prompt_early && !late_hidden) {
+                late_hidden = true;
+                return;
+            }
             const bool part = prompt_step > 0 && late.size() > (size_t) prompt_step;
             if (!flush_prompt(part ? prompt_step : SIZE_MAX) || part) {
                 return;
