@@ -11,6 +11,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-output-split.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -661,6 +662,8 @@ llama_context::llama_context(
         }
 
         sched_reserve();
+
+        output_split = llama_output_split::create(model, backends);
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -2256,7 +2259,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    gparams.split_output = output_split && mctx && n_outputs > 0 && n_outputs <= llama_output_split::N_OUTPUTS_MAX &&
+            logits.data != nullptr && sampling.samplers.empty() && loras->empty() && !cparams.embeddings && cparams.cb_eval == nullptr;
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
@@ -2890,6 +2895,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
+        if (res->split_output && n_outputs > 0) {
+            GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+            if (!output_split->compute(res->get_embd(), n_outputs, logits.data + n_outputs_prev*n_vocab)) {
+                LLAMA_LOG_ERROR("%s: failed to compute the output\n", __func__);
+                return -3;
+            }
+        }
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
@@ -3630,6 +3642,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.split_output =*/ false,
     };
 }
 

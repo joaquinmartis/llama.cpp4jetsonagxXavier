@@ -239,6 +239,10 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
+    if (split_output) {
+        res->split_output = true;
+        return;
+    }
     res->t_logits = build_lora_mm(model.output, x);
     cb(res->t_logits, "result_output", -1);
 }

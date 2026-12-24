@@ -834,6 +834,9 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    // [TAG_OUTPUT_SPLIT] made by the first context that uses it
+    mutable std::shared_ptr<struct llama_output_rows> output_rows;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 

@@ -3,6 +3,7 @@
 
 #include "ggml-version.h"
 #include "ggml-backend.h"
+#include "ggml-graph-uid.h"
 #include "ggml-impl.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
@@ -53,6 +54,10 @@
 #endif
 
 #define UNUSED GGML_UNUSED
+
+void ggml_graph_renew_uid(struct ggml_cgraph * cgraph) {
+    cgraph->uid = ggml_graph_next_uid();
+}
 
 static_assert(GGML_VERSION_MAJOR == 1, "major version update requires attending to all [TAG_GGML_VERSION_MAJOR_UPDATE] tags");
 

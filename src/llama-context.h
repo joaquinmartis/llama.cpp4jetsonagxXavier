@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+struct llama_output_split;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -494,6 +495,9 @@ private:
     };
     std::vector<graph_slot> graph_slots;
     size_t                  graph_slot_cur = 0;
+
+    // [TAG_OUTPUT_SPLIT] nullptr if the output device computes all the logits
+    std::unique_ptr<llama_output_split> output_split;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
