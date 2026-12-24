@@ -8924,8 +8924,11 @@ static void ggml_compute_forward_top_k_f32(
 
         std::copy(tmp, tmp + top_k, dst_data);
 
-        // emphasize that the order is not important
-        if (top_k > 1) {
+        if (ggml_get_op_params_i32(dst, 0) != 0) {
+            // see ggml_top_k_set_ascending()
+            std::sort(dst_data, dst_data + top_k);
+        } else if (top_k > 1) {
+            // emphasize that the order is not important
             std::swap(dst_data[0], dst_data[1]);
         }
     }

@@ -6990,6 +6990,12 @@ struct ggml_tensor * ggml_top_k_mask_prefix(
     return result;
 }
 
+void ggml_top_k_set_ascending(struct ggml_tensor * top_k) {
+    GGML_ASSERT(top_k->op == GGML_OP_TOP_K);
+
+    ggml_set_op_params_i32(top_k, 0, 1);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ggml_hash_set ggml_hash_set_new(size_t size) {

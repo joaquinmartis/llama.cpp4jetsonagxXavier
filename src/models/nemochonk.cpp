@@ -576,9 +576,11 @@ class llm_graph_input_n_visible : public llm_graph_input_i {
 public:
     llm_graph_input_n_visible(const llama_kv_cache_context * mctx, uint32_t top_k) : mctx(mctx), top_k(top_k) {}
 
+    static constexpr uint32_t n_kv_max = 262144; // of ggml_top_k_set_ascending() in CUDA
+
     // LLAMA_ATTN_GATHER. All the tokens have to see enough cells to fill their selection
     bool use_gather(const llama_cparams & cparams, uint32_t n_first) const {
-        return cparams.attn_gather > 0 && mctx->get_n_kv() >= cparams.attn_gather && mctx->get_n_kv() > top_k && n_first + 1 >= top_k &&
+        return cparams.attn_gather > 0 && mctx->get_n_kv() >= cparams.attn_gather && mctx->get_n_kv() > top_k && mctx->get_n_kv() <= n_kv_max && n_first + 1 >= top_k &&
             mctx->type_k() == GGML_TYPE_F16 && mctx->type_v() == GGML_TYPE_F16;
     }
 
@@ -663,6 +665,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
             cb(scores, "indexer_score", il);
             auto * top = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
             cb(top, "indexer_top_k", il);
+            if (gather) {
+                // the attention adds in this order
+                ggml_top_k_set_ascending(top);
+            }
             // in order, so that the parts use the same memory
             ggml_build_forward_expand(gf, top);
             indices = indices ? ggml_concat(ctx0, indices, top, 1) : top;

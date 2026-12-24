@@ -18,6 +18,9 @@ GGML_API struct ggml_tensor * ggml_top_k_mask_prefix(
         struct ggml_tensor  * top_k,
         int64_t               n_kv);
 
+// the result of ggml_top_k() has no order, and it can change from run to run. With this, each row is in ascending order of the indices
+GGML_API void ggml_top_k_set_ascending(struct ggml_tensor * top_k);
+
 #ifdef __cplusplus
 }
 #endif
