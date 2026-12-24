@@ -367,6 +367,9 @@ extern "C" {
     // Schedulers that share buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
     GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
 
+    // For a child whose parent keeps the overlap of its own graphs: the caller synchronizes all the backends each time that it changes from one to the other
+    GGML_API void                 ggml_backend_sched_set_turns(ggml_backend_sched_t child);
+
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
 

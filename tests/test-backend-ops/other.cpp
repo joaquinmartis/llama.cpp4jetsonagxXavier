@@ -1861,6 +1861,31 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// GGML_OP_HC_STEP
+struct test_hc_step : public test_case {
+    const int64_t n;
+    const int     n_read;
+    const ggml_type type_mix;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, n_read, type_mix);
+    }
+
+    test_hc_step(int64_t n, int n_read, ggml_type type_mix) : n(n), n_read(n_read), type_mix(type_mix) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, n);
+        ggml_tensor * mix     = ggml_new_tensor_2d(ctx, type_mix, 3, 3);
+        ggml_tensor * write   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * update  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor * read0   = n_read > 0 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3) : nullptr;
+        ggml_tensor * read1   = n_read > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3) : nullptr;
+        ggml_tensor * out = ggml_hc_step(ctx, streams, mix, write, update, read0, read1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -4003,6 +4028,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
+    }
+    for (int64_t n : { 1, 255, 3072, 3072*2, 3072*512 }) {
+        for (int n_read : { 0, 1, 2 }) {
+            for (ggml_type type_mix : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+                test_cases.emplace_back(new test_hc_step(n, n_read, type_mix));
+            }
+        }
     }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));

@@ -11822,6 +11822,46 @@ void ggml_compute_forward_dsv4_hc_pre(
     }
 }
 
+// ggml_compute_forward_hc_step
+
+void ggml_compute_forward_hc_step(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * mix = dst->src[1];
+
+    const int64_t n_stream = dst->src[0]->ne[0];
+    const int64_t n        = dst->src[0]->ne[1];
+
+    const float * streams = (const float *) dst->src[0]->data;
+    const float * write   = (const float *) dst->src[2]->data;
+    const float * update  = (const float *) dst->src[3]->data;
+    float       * out     = (float *) dst->data;
+
+    const int64_t dr  = (n + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, n);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        for (int64_t m = 0; m < n_stream; ++m) {
+            float acc = 0.0f;
+            for (int64_t k = 0; k < n_stream; ++k) {
+                const float w = mix->type == GGML_TYPE_BF16 ?
+                    GGML_BF16_TO_FP32(((const ggml_bf16_t *) mix->data)[m*n_stream + k]) : ((const float *) mix->data)[m*n_stream + k];
+                acc += w*streams[i*n_stream + k];
+            }
+            out[i*n_stream + m] = acc + write[m]*update[i];
+        }
+        for (int r = 0; r < 2 && dst->src[4 + r] != nullptr; ++r) {
+            const float * read = (const float *) dst->src[4 + r]->data;
+            float acc = 0.0f;
+            for (int64_t k = 0; k < n_stream; ++k) {
+                acc += read[k]*out[i*n_stream + k];
+            }
+            out[(n_stream + r)*n + i] = acc;
+        }
+    }
+}
+
 // ggml_compute_forward_dsv4_hc_post
 
 template <typename T>

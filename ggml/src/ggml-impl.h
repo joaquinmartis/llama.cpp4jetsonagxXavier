@@ -861,6 +861,13 @@ struct ggml_gallocr;
 // true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
+// galloc is a child that never has work in the buffers at the same time as its parent: all the backends are synchronized before one of them
+// uses the buffers after the other. The parent can plan a graph in buffers that its own graphs still use, as if they were not shared
+void ggml_gallocr_set_turns(struct ggml_gallocr * galloc);
+
+// ggml_gallocr_buf_pool_shared without the allocators that take turns
+bool ggml_gallocr_buf_pool_shared_no_turns(struct ggml_gallocr * galloc);
+
 #ifdef __cplusplus
 }
 #endif

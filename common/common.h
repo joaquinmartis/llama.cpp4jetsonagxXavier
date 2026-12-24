@@ -403,6 +403,9 @@ struct common_params_speculative_ngram_copy {
 
     float max_loss = 0.01f; // time that rejected drafts can cost, relative to the generation without drafts. < 0 = no limit
 
+    // keep the recurrent state inputs of a whole draft, so that a partly rejected one needs no snapshot and its tokens are not evaluated again
+    bool rollback = false;
+
     int32_t n_max() const {
         int32_t res = 0;
         for (const auto & step : steps) {
@@ -452,7 +455,11 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t res = needs_rs_seq ? draft.n_max : 0u;
+        if (ngram_copy.rollback && std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) != types.end()) {
+            res = std::max<uint32_t>(res, ngram_copy.n_max());
+        }
+        return res;
     }
 };
 
@@ -1173,6 +1180,8 @@ struct common_memory {
 // tokens or more is evaluated in that many parts, and in more if a part would be larger than n_ubatch. Unset or 0: ubatches of n_ubatch
 // tokens and one with the rest. 1: the default table. "1:N": always N parts, to measure the table.
 // The parts are batches of the caller, so that all of them follow the same rule and the compute buffers do not change.
+// LLAMA_PROMPT_SPLIT_TAPER=P: every part has P percent of the tokens of the one before it. The first devices of the chain are never idle
+// if they are the slower ones, so only the last part adds the time of the last device. 100 (default): equal parts.
 struct common_prompt_split {
     common_prompt_split();
 
@@ -1187,7 +1196,9 @@ struct common_prompt_split {
 private:
     std::vector<std::pair<int32_t, int32_t>> table; // tokens, parts
 
-    int32_t size   = 0; // of the parts of the current plan
+    float   taper  = 1.0f;
+    int32_t n_part = 0; // parts of the current plan that were not returned yet
+    int32_t size   = 0; // of the parts of the current plan if they are equal
     int32_t n_plan = 0; // tokens of the current plan that were not returned yet
     int32_t n_max  = 0; // largest part since reset(), the devices may still work on it
 };

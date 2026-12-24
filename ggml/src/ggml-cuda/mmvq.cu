@@ -526,7 +526,18 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// Q5_P and Q6_P with one or two columns can use only the warps that have weights to read: with short rows (K = 768 to 4096) two or three of
+// the four warps of a block have none, but they keep the block from being replaced. There is only one iteration, so the sums are the same.
+// small_k: the first of these kernels, or the one with a warp for each row if there is one column. halve_iters: half of its warps
+static constexpr __host__ __device__ bool mmvq_qp_warps(ggml_type type, int ncols_dst, int table_id) {
+    return (type == GGML_TYPE_Q5_P || type == GGML_TYPE_Q6_P) && ncols_dst <= 2 &&
+        (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_TURING);
+}
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+    if (small_k && mmvq_qp_warps(type, ncols_dst, table_id)) {
+        return (ncols_dst == 1 ? 4 : 2) / (halve_iters ? 2 : 1);
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
@@ -697,6 +708,9 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (small_k && mmvq_qp_warps(type, ncols_dst, table_id)) {
+        return ncols_dst == 1 ? 4 : 2;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
             case 2:
@@ -1638,6 +1652,170 @@ static __global__ void mul_mat_vec_q_volta(
     }
 }
 
+// mul_mat_vec_q_volta with half_tail for MXFP4 rows of 24 blocks (K = 768), where that kernel has more instructions around its loop than
+// in it: a warp reads the row in one and a half iterations. Here
+// - a warp computes groups*rows_per_group rows and reads the q8_1 values only once, they stay in registers
+// - a row has 408 bytes, so for a thread the weights have the same alignment in every row, and its address is a constant offset
+// - the loads of a group of rows are all issued before the first one is used
+// - the sums of the rows of a group share the shuffles: a row needs only 1/2 of the threads after the first one, 1/4 after the second one
+// The additions are those of mul_mat_vec_q_volta in the same order, so the result is the same bit for bit.
+// Grid: (rows, used experts, tokens)
+#define MXFP4_SHORT_BLOCKS 24
+
+template <int rows_per_group, int groups>
+__launch_bounds__(4*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_q_mxfp4_short(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr, const uint3 nchannels_y,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint32_t ids_stride) {
+    static_assert(rows_per_group == 2 || rows_per_group == 4 || rows_per_group == 8, "bad rows_per_group");
+    constexpr int pairs     = rows_per_group/2;
+    constexpr int row_bytes = MXFP4_SHORT_BLOCKS*sizeof(block_mxfp4);
+    static_assert(row_bytes % 4 == 0, "the alignment must be the same for all rows");
+
+    const uint8_t     * GGML_CUDA_RESTRICT vx  = (const uint8_t *) vx_ptr;
+    const block_q8_1  * GGML_CUDA_RESTRICT vy  = (const block_q8_1 *) vy_ptr;
+    const int32_t     * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float             * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    const int      lane    = threadIdx.x;
+    const bool     high    = lane >= WARP_SIZE/2;
+    const uint32_t channel = blockIdx.y;
+    const uint32_t token   = blockIdx.z;
+    const uint32_t row0    = (blockIdx.x*4 + threadIdx.y)*rows_per_group*groups;
+
+    // the row of a group whose sum ends in this thread: bit 4 of the thread is the row of the pair, the next bits are the pair
+    constexpr int bits_pair = pairs == 1 ? 0 : pairs == 2 ? 1 : 2;
+    const int  pair_out  = (lane & (WARP_SIZE/2 - 1)) >> (4 - bits_pair);
+    const bool write_row = (lane & ((WARP_SIZE/2 >> bits_pair) - 1)) == 0;
+
+    float       * out    = dst + (size_t) token*stride_col_dst + channel*stride_channel_dst + row0 + 2*pair_out + high;
+    const int32_t expert = ids[token*ids_stride + channel];
+    if (expert < 0) {
+        // a negative id skips the expert, its rows of the result are zero
+        if (write_row) {
+            for (int g = 0; g < groups; ++g) {
+                out[g*rows_per_group] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    // the thread has 8 bytes of block kb[0] of all rows, and of block kb[1] of the odd rows (threads 16-31) or the even rows
+    const int kqs   = 2*(lane % 2);
+    const int kb[2] = { lane/2, WARP_SIZE/2 + (lane % (WARP_SIZE/2))/2 };
+
+    struct source {
+        // from vx in bytes: with pointers here the compiler does not know that they are global memory
+        int64_t  e;
+        int64_t  lo; // 2 words
+        int64_t  hi; // the last word, lo + 4 if the data is aligned
+        uint32_t sh;
+        int      u[4];
+        float    d;
+    };
+    source src[2];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int64_t       x = ((int64_t) expert*stride_channel_x + (int64_t) row0*MXFP4_SHORT_BLOCKS + kb[t])*sizeof(block_mxfp4);
+        const block_q8_1  * y = vy + (size_t) token*stride_col_y + fastmodulo(channel, nchannels_y)*stride_channel_y + kb[t];
+        const uintptr_t     a = (uintptr_t) vx + x + offsetof(block_mxfp4, qs) + 4*kqs;
+        const int         * q = (const int *) y->qs + kqs;
+        const int2         u0 = mxfp4_order(q[0], q[4]);
+        const int2         u1 = mxfp4_order(q[1], q[5]);
+        src[t].e    = x + offsetof(block_mxfp4, e);
+        src[t].lo   = (int64_t) (( a      & ~(uintptr_t) 3) - (uintptr_t) vx);
+        src[t].hi   = (int64_t) (((a + 7) & ~(uintptr_t) 3) - (uintptr_t) vx);
+        src[t].sh   = 8*(a & 3);
+        src[t].u[0] = u0.x;
+        src[t].u[1] = u0.y;
+        src[t].u[2] = u1.x;
+        src[t].u[3] = u1.y;
+        src[t].d    = __low2float(y->ds);
+    }
+    // the half iteration of the odd rows
+    const int tail_bytes = high ? row_bytes : 0;
+    src[1].e  += tail_bytes;
+    src[1].lo += tail_bytes;
+    src[1].hi += tail_bytes;
+
+    struct raw {
+        uint32_t w[3];
+        uint32_t e;
+    };
+    const auto load = [&](const source & s, const int row) {
+        const uint32_t * lo = (const uint32_t *) (vx + s.lo + row*row_bytes);
+        const uint32_t * hi = (const uint32_t *) (vx + s.hi + row*row_bytes);
+        return raw{ { lo[0], lo[1], hi[0] }, vx[s.e + row*row_bytes] };
+    };
+    // 0.0f + d*sumi, as in the first addition to a partial sum
+    const auto dot = [](const source & s, const raw & r) {
+        const mxfp4_magnitudes m0 = mxfp4_split(__funnelshift_r(r.w[0], r.w[1], s.sh));
+        const mxfp4_magnitudes m1 = mxfp4_split(__funnelshift_r(r.w[1], r.w[2], s.sh));
+        int pos = ggml_cuda_dp4a(m0.p[0], s.u[0], 0);
+        int neg = ggml_cuda_dp4a(m0.n[0], s.u[0], 0);
+        pos = ggml_cuda_dp4a(m0.p[1], s.u[1], pos);
+        neg = ggml_cuda_dp4a(m0.n[1], s.u[1], neg);
+        pos = ggml_cuda_dp4a(m1.p[0], s.u[2], pos);
+        neg = ggml_cuda_dp4a(m1.n[0], s.u[2], neg);
+        pos = ggml_cuda_dp4a(m1.p[1], s.u[3], pos);
+        neg = ggml_cuda_dp4a(m1.n[1], s.u[3], neg);
+        const float d = ggml_cuda_e8m0_to_fp32(r.e) * 0.5f * s.d;
+        return 0.0f + d*(pos - neg);
+    };
+
+    for (int g = 0; g < groups; ++g) {
+        raw full[rows_per_group];
+        raw tail[pairs];
+#pragma unroll
+        for (int i = 0; i < pairs; ++i) {
+            full[2*i + 0] = load(src[0], 2*i + 0);
+            full[2*i + 1] = load(src[0], 2*i + 1);
+            tail[i]       = load(src[1], 2*i);
+        }
+
+        // The sum of a row starts with (full[j] + tail[j]) + full[j + 16] for j < 16. The even row of a pair stays in threads 0-15,
+        // the odd one goes to threads 16-31, which have its half iteration.
+        float sum[pairs];
+#pragma unroll
+        for (int i = 0; i < pairs; ++i) {
+            const float f0   = dot(src[0], full[2*i + 0]);
+            const float f1   = dot(src[0], full[2*i + 1]);
+            const float t    = dot(src[1], tail[i]);
+            const float recv = __shfl_xor_sync(0xFFFFFFFF, high ? f0 : f1, WARP_SIZE/2, WARP_SIZE);
+            sum[i] = high ? (recv + t) + f1 : (f0 + t) + recv;
+        }
+        int offset = WARP_SIZE/4;
+#pragma unroll
+        for (int n = pairs; n > 1; n /= 2) {
+            const bool second = lane & offset;
+#pragma unroll
+            for (int i = 0; i < n/2; ++i) {
+                // the pairs are separated from the highest bit of pair_out on
+                const float a = sum[i];
+                const float b = sum[i + n/2];
+                sum[i] = (second ? b : a) + __shfl_xor_sync(0xFFFFFFFF, second ? a : b, offset, WARP_SIZE);
+            }
+            offset /= 2;
+        }
+#pragma unroll
+        for (int o = WARP_SIZE/4 >> bits_pair; o > 0; o /= 2) {
+            sum[0] += __shfl_xor_sync(0xFFFFFFFF, sum[0], o, WARP_SIZE);
+        }
+        if (write_row) {
+            *out = sum[0];
+        }
+
+        out += rows_per_group;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            src[t].e  += rows_per_group*row_bytes;
+            src[t].lo += rows_per_group*row_bytes;
+            src[t].hi += rows_per_group*row_bytes;
+        }
+    }
+}
+
 // The weights of one thread for two dot products of 4 values of a Q8_0 block, as loaded from the memory.
 template <int load>
 struct q8_0_raw {
@@ -2421,6 +2599,25 @@ static bool mmvq_volta_mxfp4_tail() {
     return tail;
 }
 
+// GGML_CUDA_VOLTA_MXFP4_SHORT=R:N: MUL_MAT_ID with K = 768 and up to 8 tokens uses mul_mat_vec_q_mxfp4_short with R rows per group
+// (2, 4 or 8) and N groups per warp (1, 2, 4 or 8). 0 = default, off. Read for each operation, so that a benchmark can compare them.
+// R below 0: on all NVIDIA GPUs, for tests.
+static bool mmvq_volta_mxfp4_short(const bool volta, int & rows, int & groups) {
+    const char * env = getenv("GGML_CUDA_VOLTA_MXFP4_SHORT");
+    if (env == nullptr || atoi(env) == 0) {
+        return false;
+    }
+    groups = 4;
+    const int n = sscanf(env, "%d:%d", &rows, &groups);
+    const bool force = rows < 0;
+    rows = abs(rows);
+    if (n < 1 || (rows != 2 && rows != 4 && rows != 8) || (groups != 1 && groups != 2 && groups != 4 && groups != 8)) {
+        GGML_LOG_WARN("%s: GGML_CUDA_VOLTA_MXFP4_SHORT must be rows:groups, rows 2, 4 or 8, groups 1, 2, 4 or 8\n", __func__);
+        return false;
+    }
+    return volta || force;
+}
+
 // GGML_CUDA_VOLTA_MOE_TOKENS=N: MUL_MAT_ID with 2 to N tokens (the verification of a draft) runs the kernel of one token for
 // every token. The experts of the tokens differ, so there is little to share, and the result is the same as without a draft.
 // 0 = default, use mul_mat_vec_q_moe
@@ -2522,6 +2719,40 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return idle * 8 <= iters_wide * 2;
     };
 
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        int rows   = 0;
+        int groups = 0;
+        const bool volta = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+        if (has_ids && blocks_per_row_x == MXFP4_SHORT_BLOCKS && stride_row_x == MXFP4_SHORT_BLOCKS && type_dst == GGML_TYPE_F32 &&
+                nsamples_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up && !fusion.x_bias &&
+                mmvq_volta_mxfp4_short(volta, rows, groups) && nrows_dst % (4*rows*groups) == 0) {
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+                dim3(nrows_dst/(4*rows*groups), nchannels_dst, ncols_dst), dim3(warp_size, 4, 1), 0, stream);
+            const auto launch = [&](auto kernel) {
+                ggml_cuda_kernel_launch(kernel, launch_params, vx, vy, ids, (float *) dst, nchannels_y_fd, (uint32_t) stride_col_y,
+                    (uint32_t) stride_col_dst, (uint32_t) stride_channel_x, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                    (uint32_t) ids_stride);
+            };
+            switch (10*rows + groups) {
+                case 21: launch(mul_mat_vec_q_mxfp4_short<2, 1>); break;
+                case 22: launch(mul_mat_vec_q_mxfp4_short<2, 2>); break;
+                case 24: launch(mul_mat_vec_q_mxfp4_short<2, 4>); break;
+                case 28: launch(mul_mat_vec_q_mxfp4_short<2, 8>); break;
+                case 41: launch(mul_mat_vec_q_mxfp4_short<4, 1>); break;
+                case 42: launch(mul_mat_vec_q_mxfp4_short<4, 2>); break;
+                case 44: launch(mul_mat_vec_q_mxfp4_short<4, 4>); break;
+                case 48: launch(mul_mat_vec_q_mxfp4_short<4, 8>); break;
+                case 81: launch(mul_mat_vec_q_mxfp4_short<8, 1>); break;
+                case 82: launch(mul_mat_vec_q_mxfp4_short<8, 2>); break;
+                case 84: launch(mul_mat_vec_q_mxfp4_short<8, 4>); break;
+                case 88: launch(mul_mat_vec_q_mxfp4_short<8, 8>); break;
+                default: GGML_ABORT("fatal error");
+            }
+            return;
+        }
+    }
+
     if (has_ids && ncols_dst > 1) {
         if constexpr (type == GGML_TYPE_MXFP4) {
             const bool volta     = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
@@ -2573,6 +2804,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    [[maybe_unused]] bool qp_warps = false;
     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q5_P || type == GGML_TYPE_Q6_P) {
         const bool volta         = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
         // the only fusion of this kernel is an F32 bias (MUL_MAT + ADD)
@@ -2585,8 +2817,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
         if (type == GGML_TYPE_Q5_P || type == GGML_TYPE_Q6_P) {
             static const bool force_qp = getenv("GGML_CUDA_VOLTA_MMVQ_QP_FORCE") != nullptr;
             force = force_qp;
+            // GGML_CUDA_VOLTA_MMVQ_QP_WARPS=1: mul_mat_vec_q with only the warps that have weights to read, 0 = default
+            const char * env_warps = getenv("GGML_CUDA_VOLTA_MMVQ_QP_WARPS");
+            qp_warps = env_warps != nullptr && atoi(env_warps) != 0 && (volta || (force && GGML_CUDA_CC_IS_NVIDIA(cc))) &&
+                mmvq_qp_warps(type, ncols_dst, table_id);
         }
-        int        rows_per_warp = (volta || (force && GGML_CUDA_CC_IS_NVIDIA(cc))) && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only ? mmvq_volta_rows_per_warp(type) : 0;
+        int        rows_per_warp = !qp_warps && (volta || (force && GGML_CUDA_CC_IS_NVIDIA(cc))) && ncols_dst == 1 && type_dst == GGML_TYPE_F32 && bias_only ? mmvq_volta_rows_per_warp(type) : 0;
 
         if constexpr (type == GGML_TYPE_Q8_0) {
             mmvq_q8_0_config config;
@@ -2702,7 +2938,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
 
-                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && (c_promoted || (c_small_k && mmvq_qp_warps(type, c_ncols_dst, MMVQ_PARAMETERS_GENERIC)));
 
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                               nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
@@ -2713,7 +2949,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
+            if (qp_warps && blocks_per_row_x <= 2*blocks_per_iter_1warp) {
+                launch(std::true_type{},  std::true_type{});
+            } else if (should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
             } else if (should_halve_iters()) {
                 launch(std::false_type{}, std::true_type{});
@@ -2722,7 +2960,25 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } break;
         case 2: {
-            constexpr int c_ncols_dst = 2;
+            static constexpr int c_ncols_dst = 2;
+            if constexpr (mmvq_qp_warps(type, c_ncols_dst, MMVQ_PARAMETERS_GENERIC)) {
+                const auto launch = [&](auto halve_iters_tag) {
+                    constexpr bool c_halve_iters = decltype(halve_iters_tag)::value;
+                    const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true, c_halve_iters);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true, c_halve_iters>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd,
+                         stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                };
+                if (qp_warps && blocks_per_row_x <= 2*blocks_per_iter_1warp) {
+                    if (blocks_per_row_x <= blocks_per_iter_1warp) {
+                        launch(std::true_type{});
+                    } else {
+                        launch(std::false_type{});
+                    }
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,

@@ -418,6 +418,7 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_HC_STEP,
         GGML_OP_TOP_K_MASK,
 
         GGML_OP_UNARY,
@@ -2594,6 +2595,20 @@ extern "C" {
     //                       + sum_src residual[i, src, t]*comb[dst, src, t]
     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
     //
+    // The end of a sublayer with hyper-connections and the reads of the next ones (NemoChonk), n = n_embd*n_tokens:
+    //   streams' = mix*streams + write*update, read_i = weights_i*streams'
+    // streams: [n_stream, n], mix: [n_stream, n_stream], write: [n_stream], update: n elements, read0 and read1: [n_stream] or NULL
+    // result: 1D, streams' [n_stream, n] followed by the n elements of each read
+    // the values are those of the MUL_MAT and ADD nodes that it replaces
+    GGML_API struct ggml_tensor * ggml_hc_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * mix,
+            struct ggml_tensor  * write,
+            struct ggml_tensor  * update,
+            struct ggml_tensor  * read0,
+            struct ggml_tensor  * read1);
+
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,

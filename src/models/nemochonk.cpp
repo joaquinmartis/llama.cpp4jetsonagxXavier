@@ -174,6 +174,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             }
             l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, draft ? flags | TENSOR_NOT_REQUIRED : 0);
             l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, flags);
+            l.ffn_gate_inp_bf16 = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "bf16",   i), {n_embd, n_expert}, flags | TENSOR_NOT_REQUIRED);
             l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, flags);
             l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, flags);
             l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), {d, n_embd}, flags);
@@ -326,11 +327,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     const int64_t n_stream = hparams.dsv4_hc_mult;
     int64_t n_rows = n_tokens;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    // LLAMA_HC_STEP=1: one node writes the update to the streams and reads them for the next sublayers, instead of 4 or 5 small nodes.
+    // The reads are kept here by their weights until read() takes them. The results are the same bit for bit
+    static const bool hc_step = getenv("LLAMA_HC_STEP") != nullptr && atoi(getenv("LLAMA_HC_STEP")) != 0;
+    const bool use_hc_step = hc_step && loras->empty();
+    std::map<const ggml_tensor *, ggml_tensor *> reads;
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        auto * sum = build_lora_mm(weights, streams);
+        const auto it = reads.find(weights);
+        auto * sum = it != reads.end() ? it->second : build_lora_mm(weights, streams);
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_rows), norm, nullptr, LLM_NORM_RMS, il);
     };
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, ggml_tensor * read0, ggml_tensor * read1) {
+        reads.clear();
+        if (use_hc_step && streams->type == GGML_TYPE_F32 && ggml_is_contiguous(streams) && ggml_is_contiguous(update)) {
+            const int64_t n = n_embd*n_rows;
+            auto * step = ggml_hc_step(ctx0, streams, mix, weights, update, read0, read1);
+            streams = ggml_view_2d(ctx0, step, n_stream, n, n_stream*sizeof(float), 0);
+            if (read0) {
+                reads[read0] = ggml_view_2d(ctx0, step, 1, n, sizeof(float), n_stream*n*sizeof(float));
+            }
+            if (read1) {
+                reads[read1] = ggml_view_2d(ctx0, step, 1, n, sizeof(float), (n_stream + 1)*n*sizeof(float));
+            }
+            return;
+        }
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_rows);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
@@ -367,7 +387,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                 shortcut = ggml_get_rows(ctx0, shortcut, ids);
             }
         }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        // what the next layer reads, if it is on the same device: only the streams go to another one
+        ggml_tensor * next[2] = { nullptr, nullptr };
+        if (il + 1 == n_layer) {
+            next[0] = model.dev_output() == model.dev_layer(il) ? model.hc_head_read : nullptr;
+        } else if (model.dev_layer(il + 1) == model.dev_layer(il)) {
+            next[0] = model.layers[il + 1].hc_attn_read;
+            next[1] = model.layers[il + 1].hc_moe_read;
+        }
+        write(l.hc_attn_mix, l.hc_attn_write, cur, l.ffn_norm ? l.hc_ffn_read : next[0], l.ffn_norm ? nullptr : next[1]);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
@@ -380,7 +408,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur, next[0], next[1]);
         }
         cb(streams, "l_out", il);
     }
@@ -447,7 +475,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+    // up to 3 columns MMVF reads BF16 with the result of F32, bit for bit; other kernels are faster with more
+    const bool router_bf16 = l.ffn_gate_inp_bf16 != nullptr && ggml_nelements(routed) <= 3*routed->ne[0];
+    auto * logits = build_lora_mm(router_bf16 ? l.ffn_gate_inp_bf16 : l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,

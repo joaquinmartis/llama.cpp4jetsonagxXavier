@@ -1124,6 +1124,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "HC_STEP",
     "TOP_K_MASK",
 
     "UNARY",
@@ -1146,7 +1147,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1241,6 +1242,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "hc_step(streams, mix, write, update, reads)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
 
     "unary(x)",
@@ -1263,7 +1265,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6836,6 +6838,41 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
         struct ggml_tensor  * gate,
         float                 scale) {
     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
+}
+
+// ggml_hc_step
+
+struct ggml_tensor * ggml_hc_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * mix,
+        struct ggml_tensor  * write,
+        struct ggml_tensor  * update,
+        struct ggml_tensor  * read0,
+        struct ggml_tensor  * read1) {
+    const int64_t n_stream = streams->ne[0];
+    const int64_t n        = streams->ne[1];
+
+    GGML_ASSERT(ggml_is_matrix(streams) && ggml_is_contiguous(streams) && streams->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(update) && ggml_nelements(update) == n && update->type == GGML_TYPE_F32);
+    GGML_ASSERT(mix->ne[0] == n_stream && mix->ne[1] == n_stream && ggml_is_matrix(mix) && ggml_is_contiguous(mix));
+    GGML_ASSERT(mix->type == GGML_TYPE_F32 || mix->type == GGML_TYPE_BF16);
+    GGML_ASSERT(ggml_nelements(write) == n_stream && write->type == GGML_TYPE_F32);
+    GGML_ASSERT(read0 != NULL || read1 == NULL);
+    GGML_ASSERT(read0 == NULL || (ggml_nelements(read0) == n_stream && read0->type == GGML_TYPE_F32));
+    GGML_ASSERT(read1 == NULL || (ggml_nelements(read1) == n_stream && read1->type == GGML_TYPE_F32));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n*(n_stream + (read0 != NULL) + (read1 != NULL)));
+
+    result->op     = GGML_OP_HC_STEP;
+    result->src[0] = streams;
+    result->src[1] = mix;
+    result->src[2] = write;
+    result->src[3] = update;
+    result->src[4] = read0;
+    result->src[5] = read1;
+
+    return result;
 }
 
 // ggml_dsv4_hc_post

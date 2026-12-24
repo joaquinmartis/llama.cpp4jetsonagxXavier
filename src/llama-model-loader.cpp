@@ -930,7 +930,65 @@ llama_model_loader::llama_model_loader(
     this->load_mtp = load_mtp;
 }
 
+void llama_model_loader::convert_routers() {
+    // LLAMA_ROUTER_BF16=1: the F32 routers of the experts whose values are all BF16 values (the model was made from BF16 weights) are
+    // stored as BF16, without any loss. Use it with GGML_CUDA_BF16_AS_F32=256 in all processes to have also the same results bit for bit
+    // LLAMA_ROUTER_BF16=2: keep the F32 weights and add a BF16 copy (blk.N.ffn_gate_inp.bf16), which the graph uses with up to 3 tokens.
+    // Bigger batches do not read BF16 faster: they would convert the weights to F32 each time
+    const char * env = getenv("LLAMA_ROUTER_BF16");
+    const int mode = env != nullptr ? atoi(env) : 0;
+    if (mode == 0 || files.empty()) {
+        return;
+    }
+    std::vector<std::pair<std::string, llama_tensor_weight>> copies;
+    int n_converted = 0;
+    int n_kept      = 0;
+    std::vector<uint32_t> data;
+    for (auto & it : weights_map) {
+        ggml_tensor * t = it.second.tensor;
+        const std::string suffix = ".ffn_gate_inp.weight";
+        if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) != 2 || it.first.size() < suffix.size() ||
+                it.first.compare(it.first.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        data.resize(ggml_nelements(t));
+        files.at(it.second.idx)->seek(it.second.offs, SEEK_SET);
+        files.at(it.second.idx)->read_raw(data.data(), ggml_nbytes(t));
+        if (std::any_of(data.begin(), data.end(), [](const uint32_t v) { return (v & 0xFFFF) != 0; })) {
+            n_kept++;
+            continue;
+        }
+        if (mode == 2) {
+            const std::string name = it.first.substr(0, it.first.size() - strlen("weight")) + "bf16";
+            if (contexts_router == nullptr) {
+                contexts_router.reset(ggml_init({ ggml_tensor_overhead()*weights_map.size(), nullptr, true }));
+            }
+            llama_tensor_weight weight = it.second;
+            weight.tensor = ggml_new_tensor_2d(contexts_router.get(), GGML_TYPE_BF16, t->ne[0], t->ne[1]);
+            ggml_set_name(weight.tensor, name.c_str());
+            n_bytes += ggml_nbytes(weight.tensor);
+            copies.emplace_back(name, weight);
+            n_converted++;
+            continue;
+        }
+        n_bytes -= ggml_nbytes(t)/2;
+        t->type  = GGML_TYPE_BF16;
+        t->nb[0] = ggml_type_size(t->type);
+        t->nb[1] = ggml_row_size(t->type, t->ne[0]);
+        t->nb[2] = t->nb[1]*t->ne[1];
+        t->nb[3] = t->nb[2];
+        n_converted++;
+    }
+    for (const auto & it : copies) {
+        weights_map.emplace(it.first, it.second);
+        n_tensors++;
+    }
+    LLAMA_LOG_INFO("%s: %d routers %s bf16 without loss, %d only f32\n", __func__, n_converted, mode == 2 ? "also as" : "as", n_kept);
+}
+
 void llama_model_loader::convert_tensors() {
+    convert_routers();
+
     const char * env = getenv("LLAMA_DENSE_TYPE");
     if (env == nullptr || *env == '\0' || files.empty()) {
         return;
@@ -999,10 +1057,29 @@ void llama_model_loader::convert_tensors() {
     }
     LLAMA_LOG_INFO("%s: %.1f MiB -> %.1f MiB, %d tensors keep their type because of their row size\n", __func__,
             size_old/1024.0/1024.0, size_new/1024.0/1024.0, n_skipped);
+
+    // LLAMA_DENSE_STATS=file: the second moments of the inputs, from llama-dense-sens. Without it each weight is rounded to the nearest value
+    const char * path = getenv("LLAMA_DENSE_STATS");
+    if (path != nullptr && *path != '\0') {
+        dense_stats = std::make_unique<llama_dense_stats>();
+        if (!dense_stats->open(path)) {
+            throw std::runtime_error(format("LLAMA_DENSE_STATS: cannot read '%s'", path));
+        }
+        int n_found = 0;
+        int n_total = 0;
+        for (const auto & it : weights_map) {
+            if (it.second.tensor->type != it.second.type_file && it.second.type_file == GGML_TYPE_Q8_0) {
+                n_total++;
+                n_found += dense_stats->has(it.first, it.second.tensor->ne[0]);
+            }
+        }
+        LLAMA_LOG_INFO("%s: input moments for %d of %d tensors\n", __func__, n_found, n_total);
+    }
 }
 
-// reads a Q8_0 tensor from the file and sets it as cur->type, a few MiB at a time
-static void load_converted_tensor(llama_file & file, const size_t offs, const ggml_type type_file, ggml_tensor * cur) {
+// reads a Q8_0 or F32 tensor from the file and sets it as cur->type, a few MiB at a time
+// moments: of the inputs of the tensor, can be null
+static void load_converted_tensor(llama_file & file, const size_t offs, const ggml_type type_file, ggml_tensor * cur, const llama_dense_stats::input * moments) {
     const int64_t n_per_row    = cur->ne[0];
     const int64_t nrows        = ggml_nrows(cur);
     const size_t  row_size_src = ggml_row_size(type_file, n_per_row);
@@ -1026,8 +1103,17 @@ static void load_converted_tensor(llama_file & file, const size_t offs, const gg
             tasks.push_back(std::async(std::launch::async, [&, i0] {
                 const int64_t n = std::min(rows_thread, nr - i0);
                 std::vector<float> data(n*n_per_row);
-                to_float(src.data() + i0*row_size_src, data.data(), n*n_per_row);
-                ggml_quantize_chunk(cur->type, data.data(), dst.data() + i0*row_size_dst, 0, n, n_per_row, nullptr);
+                if (type_file == GGML_TYPE_F32) {
+                    memcpy(data.data(), src.data() + i0*row_size_src, n*row_size_src);
+                } else {
+                    to_float(src.data() + i0*row_size_src, data.data(), n*n_per_row);
+                }
+                if (moments != nullptr) {
+                    ggml_quantize_qp_moments(cur->type, data.data(), dst.data() + i0*row_size_dst, n, n_per_row,
+                            moments->d.data(), moments->f.data(), (int) moments->r, 3);
+                } else {
+                    ggml_quantize_chunk(cur->type, data.data(), dst.data() + i0*row_size_dst, 0, n, n_per_row, nullptr);
+                }
             }));
         }
         for (auto & task : tasks) {
@@ -1996,7 +2082,9 @@ bool llama_model_loader::load_all_data(
             if (cur->data == nullptr) {
                 throw std::runtime_error(format("LLAMA_DENSE_TYPE: tensor '%s' is mapped from the file, use --no-mmap or offload it", ggml_get_name(cur)));
             }
-            load_converted_tensor(*files.at(weight->idx), weight->offs, weight->type_file, cur);
+            const bool is_qp = cur->type == GGML_TYPE_Q6_P || cur->type == GGML_TYPE_Q5_P;
+            load_converted_tensor(*files.at(weight->idx), weight->offs, weight->type_file, cur,
+                    dense_stats && is_qp ? dense_stats->find(ggml_get_name(cur), cur->ne[0]) : nullptr);
             size_done += n_size;
             continue;
         }

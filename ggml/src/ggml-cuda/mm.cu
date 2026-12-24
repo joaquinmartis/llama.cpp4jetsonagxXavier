@@ -618,6 +618,29 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // GGML_CUDA_BF16_AS_F32=rows (256): BF16 matrices with this many rows or more (the routers with LLAMA_ROUTER_BF16=1) have the result of
+    // the same weights in F32 bit for bit: where F32 weights take MMVF, MMVF reads BF16, otherwise the weights are converted first.
+    static const int bf16_as_f32 = getenv("GGML_CUDA_BF16_AS_F32") != nullptr ? atoi(getenv("GGML_CUDA_BF16_AS_F32")) : 0;
+    if (bf16_as_f32 > 0 && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ne01 >= bf16_as_f32 && ne02*ne03*ne12*ne13 == 1 && ggml_is_contiguous(src0) && ggml_get_src_scale(dst, 0) == nullptr) {
+        ggml_tensor f32 = *src0;
+        f32.type  = GGML_TYPE_F32;
+        f32.nb[0] = sizeof(float);
+        f32.nb[1] = f32.nb[0]*ne00;
+        f32.nb[2] = f32.nb[1]*ne01;
+        f32.nb[3] = f32.nb[2];
+        const bool exact = ne11 >= 2 && ne11 <= std::min(ggml_cuda_exact_cols(), MMVF_MAX_BATCH_SIZE) &&
+            ggml_cuda_should_use_mmvf(&f32, src1->type, dst->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false);
+        if (exact || ggml_cuda_should_use_mmvf(&f32, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, 1)) {
+            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+            return false;
+        }
+        ggml_cuda_pool_alloc<float> f32_alloc(ctx.pool(), ne00*ne01);
+        ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(src0->data, f32_alloc.get(), ne00*ne01, ctx.stream());
+        f32.data = f32_alloc.get();
+        return ggml_cuda_mul_mat(ctx, &f32, src1, dst);
+    }
+
     if (const ggml_cuda_q8_0_route * route = ggml_cuda_get_q8_0_route(src0, src1, dst, cc)) {
         ggml_cuda_mul_mat_q8_0_route(ctx, src0, src1, dst, *route);
         return false;

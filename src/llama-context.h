@@ -372,6 +372,12 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // makes a graph slot the current one, 0 is the one of all the other graphs
+    void graph_slot_select(size_t i);
+
+    // the graphs that were built can no longer be reused
+    void graph_slots_reset();
+
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
 
@@ -476,6 +482,18 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // LLAMA_GRAPH_SLOTS=N: the last graph with outputs of each ubatch size from 1 to N stays allocated, with its own scheduler, in the same
+    // compute buffers. Without it the graph of the generation is built, sent and captured again after each prompt and, with a draft, each
+    // time that the number of draft tokens changes. sched, gf_res_prev and gf_res_prev_active are the ones of the current slot,
+    // and their places in graph_slots[graph_slot_cur] are empty
+    struct graph_slot {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+    std::vector<graph_slot> graph_slots;
+    size_t                  graph_slot_cur = 0;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

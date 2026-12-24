@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama-dense-stats.h"
 #include "llama.h"
 
 #include "llama-impl.h"
@@ -143,13 +144,17 @@ struct llama_model_loader {
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
     std::vector<ggml_context_ptr> contexts;
+    ggml_context_ptr contexts_router; // the BF16 copies of LLAMA_ROUTER_BF16=2
 
     std::string arch_name;
     LLM_KV      llm_kv    = LLM_KV(LLM_ARCH_UNKNOWN);
 
+    std::unique_ptr<llama_dense_stats> dense_stats;
+
     // LLAMA_DENSE_TYPE=regex=type;...: load the 2D Q8_0 tensors that match as another type
     // for each tensor the first regex that matches is used, call it before anything uses the types
     void convert_tensors();
+    void convert_routers();
 
     size_t size_done = 0;
     size_t size_data = 0;
