@@ -2321,6 +2321,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto gparams = graph_params(res, ubatch, mctx, gtype);
     gparams.cparams.rs_plain = plain;
     gparams.split_output = output_split && mctx && n_outputs > 0 && n_outputs <= llama_output_split::N_OUTPUTS_MAX &&
+            ubatch.n_tokens <= llama_output_split::N_TOKENS_MAX &&
             logits.data != nullptr && sampling.samplers.empty() && loras->empty() && !cparams.embeddings && cparams.cb_eval == nullptr;
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them

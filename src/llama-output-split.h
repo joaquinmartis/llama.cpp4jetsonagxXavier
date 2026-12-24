@@ -29,6 +29,10 @@ std::shared_ptr<llama_output_rows> llama_mtp_draft_rows(const llama_model & mode
 struct llama_output_split {
     static constexpr uint32_t N_OUTPUTS_MAX = 4;
 
+    // compute() waits for both devices, so with more tokens than this the output is a part of the graph: the parts of a prompt overlap in the
+    // devices, also when each of them has an output (llama-bench), and the few ms of the output are little there
+    static constexpr uint32_t N_TOKENS_MAX = 16;
+
     // nullptr if it is off or it cannot be used
     static std::unique_ptr<llama_output_split> create(const llama_model & model, const std::vector<ggml_backend_ptr> & backends);
 
