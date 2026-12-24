@@ -43,6 +43,7 @@ inline constexpr ggml_ab_var GGML_AB_VARS[] = {
     { "LLAMA_SPEC_MIN_ACCEPT",                false },
     { "LLAMA_MTP_PROMPT_ROWS",                false },
     { "LLAMA_MTP_PROMPT_STEP",                false },
+    { "LLAMA_MTP_PROMPT_EARLY",               false },
     { "LLAMA_MTP_DEFER",                      false },
 };
 

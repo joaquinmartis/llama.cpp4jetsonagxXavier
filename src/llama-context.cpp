@@ -1978,6 +1978,7 @@ bool llama_context::h_nextn_dev_alloc() {
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
         ev_h_nextn_read_recorded    = false;
+        h_nextn_writes.clear();
     };
 
     // __func__ inside the lambda would be "operator()"
@@ -2055,15 +2056,51 @@ bool llama_context::set_embeddings_nextn_row0(int32_t row0) {
     return true;
 }
 
-bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
-    if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
-        return false;
+// waits for the last ubatch that writes one of the rows, the device can still work on the ones after it
+void llama_context::sync_h_nextn_rows(const std::function<bool(int64_t row0, int64_t n_rows)> & uses) {
+    // from the newest one, they are recorded in the same queue
+    for (auto it = h_nextn_writes.rbegin(); it != h_nextn_writes.rend(); ++it) {
+        if (uses(it->row0, it->n_rows)) {
+            ggml_backend_event_synchronize(it->event.get());
+            return;
+        }
     }
+    // not among the last ubatches: wait for all of them
     if (ev_h_nextn_written_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
     } else {
         synchronize();
     }
+}
+
+void llama_context::record_h_nextn_write(const llama_ubatch & ubatch) {
+    if (!ubatch.data || ubatch.data->batch_idxs.empty()) {
+        h_nextn_writes.clear(); // unknown rows
+        return;
+    }
+    const auto [first, last] = std::minmax_element(ubatch.data->batch_idxs.begin(), ubatch.data->batch_idxs.end());
+    h_nextn_write write;
+    if (h_nextn_writes.size() == H_NEXTN_WRITES_MAX) {
+        write = std::move(h_nextn_writes.front());
+        h_nextn_writes.erase(h_nextn_writes.begin());
+    } else {
+        write.event.reset(ggml_backend_event_new(h_nextn_dev_dev));
+    }
+    write.row0   = h_nextn_row0 + *first;
+    write.n_rows = *last - *first + 1;
+    ggml_backend_event_record(write.event.get(), h_nextn_backend);
+    h_nextn_writes.push_back(std::move(write));
+}
+
+int32_t llama_context::get_h_nextn_last_row() const {
+    return h_nextn_writes.empty() ? -1 : (int32_t) h_nextn_writes.back().row0;
+}
+
+bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
+    if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
+        return false;
+    }
+    sync_h_nextn_rows([&](int64_t r0, int64_t n) { return r0 < row0 + n_rows && row0 < r0 + n; });
     ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
 }
@@ -2829,11 +2866,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
-        } else {
-            state_src->synchronize();
-        }
+        // the device can still compute a later ubatch, see LLAMA_MTP_PROMPT_EARLY
+        state_src->sync_h_nextn_rows([&](int64_t row0, int64_t n_rows) {
+            return std::any_of(batch_inp.tokens.begin(), batch_inp.tokens.end(), [&](const auto & t) {
+                return t.state_row >= row0 && t.state_row < row0 + n_rows;
+            });
+        });
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
@@ -2902,6 +2940,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
+
+        if (write_h_nextn) {
+            record_h_nextn_write(ubatch);
+        }
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
@@ -5745,6 +5787,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+int32_t llama_get_embeddings_nextn_last_row(const llama_context * ctx) {
+    return ctx->get_h_nextn_last_row();
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

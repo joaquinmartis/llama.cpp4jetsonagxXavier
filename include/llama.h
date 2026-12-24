@@ -1235,6 +1235,9 @@ extern "C" {
     // The next decodes write the token at batch index r to row row0 + r. Returns false if a batch of n_batch tokens does not fit
     LLAMA_API bool llama_set_embeddings_nextn_row0(struct llama_context * ctx, int32_t row0);
 
+    // First row of the last evaluated ubatch, -1 if unknown. The device can still be writing its rows, not the ones of the ubatches before.
+    LLAMA_API int32_t llama_get_embeddings_nextn_last_row(const struct llama_context * ctx);
+
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);

@@ -173,6 +173,7 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     void set_embeddings_nextn_dev_extra(uint32_t n_rows) { h_nextn_extra = n_rows; }
     bool set_embeddings_nextn_row0(int32_t row0);
+    int32_t get_h_nextn_last_row() const;
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
@@ -613,6 +614,17 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // the rows of the last ubatches, oldest first: a reader of the older ones does not wait for the newest
+    struct h_nextn_write {
+        ggml_backend_event_ptr event;
+        int64_t                row0   = 0;
+        int64_t                n_rows = 0;
+    };
+    static constexpr size_t H_NEXTN_WRITES_MAX = 4;
+    std::vector<h_nextn_write> h_nextn_writes;
+    void record_h_nextn_write(const llama_ubatch & ubatch);
+    void sync_h_nextn_rows(const std::function<bool(int64_t row0, int64_t n_rows)> & uses);
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
