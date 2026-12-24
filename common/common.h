@@ -1183,7 +1183,8 @@ struct common_memory {
 // LLAMA_PROMPT_SPLIT: with the layers on two or more devices, a prompt in one ubatch keeps all but one of them idle. In two or more equal
 // ubatches they work at the same time, but each ubatch has a fixed cost. The value is a table "tokens:parts,...": a prompt with that many
 // tokens or more is evaluated in that many parts, and in more if a part would be larger than n_ubatch. Unset or 0: ubatches of n_ubatch
-// tokens and one with the rest. 1: the default table. "1:N": always N parts, to measure the table.
+// tokens and one with the rest. 1: the default table. "1:N": always N parts, to measure the table. 0 parts, e.g. "400:2,800:0": the same
+// batches as if it was unset. For that, all the tokens that are not in the cache count, and the choice holds until the end of the prompt.
 // The parts are batches of the caller, so that all of them follow the same rule and the compute buffers do not change.
 // LLAMA_PROMPT_SPLIT_TAPER=P: every part has P percent of the tokens of the one before it. The first devices of the chain are never idle
 // if they are the slower ones, so only the last part adds the time of the last device. 100 (default): equal parts.
@@ -1192,13 +1193,16 @@ struct common_prompt_split {
 
     bool enabled() const { return !table.empty(); }
 
-    // tokens for the next batch, n_left: tokens up to the end of the prompt or to where the caller has to end a batch anyway
-    int32_t next(int32_t n_left, int32_t n_ubatch);
+    // tokens for the next batch, 0: no limit, as without the table
+    // n_left: tokens up to the end of the prompt or to where the caller has to end a batch anyway, n_prompt: up to the end of the prompt
+    int32_t next(int32_t n_left, int32_t n_ubatch, int32_t n_prompt);
 
     // before a prompt, when the devices are idle
     void reset();
 
 private:
+    int32_t find_parts(int32_t n_tokens) const;
+
     std::vector<std::pair<int32_t, int32_t>> table; // tokens, parts
 
     float   taper  = 1.0f;
@@ -1206,6 +1210,9 @@ private:
     int32_t size   = 0; // of the parts of the current plan if they are equal
     int32_t n_plan = 0; // tokens of the current plan that were not returned yet
     int32_t n_max  = 0; // largest part since reset(), the devices may still work on it
+    bool    equal  = true;  // the current plan has equal parts, not n_ubatch and the rest
+    bool    first  = true;  // no batch of the prompt yet
+    bool    plain  = false; // no table for this prompt
 };
 
 //

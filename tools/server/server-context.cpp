@@ -5499,7 +5499,7 @@ private:
                         while (pos < n_end && !is_user_break(pos)) {
                             pos++;
                         }
-                        n_part = slot.prompt_split.next(pos - n_past, n_ubatch);
+                        n_part = slot.prompt_split.next(pos - n_past, n_ubatch, slot.task->n_tokens() - n_past);
                         if (n_part > 0) {
                             n_batch_slot = std::min(n_batch_slot, batch.size() + n_part);
                         }
