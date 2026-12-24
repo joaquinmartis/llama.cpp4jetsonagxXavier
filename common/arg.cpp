@@ -3795,6 +3795,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_SLOTS"));
     add_opt(common_arg(
+        {"--ab-test"},
+        "expose POST /ab, which changes a fixed list of environment variables (ggml-ab.h) and creates the context again without loading the model, "
+        "only for benchmarks and only with --host 127.0.0.1 (default: disabled)",
+        [](common_params & params) {
+            params.ab_test = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-save-path"}, "PATH",
         "path to save slot kv cache (default: disabled)",
         [](common_params & params, const std::string & value) {

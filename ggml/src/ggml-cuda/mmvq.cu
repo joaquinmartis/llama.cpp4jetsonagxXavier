@@ -2622,11 +2622,8 @@ static bool mmvq_volta_mxfp4_short(const bool volta, int & rows, int & groups) {
 // every token. The experts of the tokens differ, so there is little to share, and the result is the same as without a draft.
 // 0 = default, use mul_mat_vec_q_moe
 static int mmvq_volta_moe_tokens() {
-    static const int n = [] {
-        const char * env = getenv("GGML_CUDA_VOLTA_MOE_TOKENS");
-        return env != nullptr ? atoi(env) : 0;
-    }();
-    return n;
+    const char * env = getenv("GGML_CUDA_VOLTA_MOE_TOKENS");
+    return env != nullptr ? atoi(env) : 0;
 }
 
 template <ggml_type type>

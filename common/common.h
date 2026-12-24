@@ -536,6 +536,7 @@ struct common_params {
     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
+    struct llama_model * model_reuse = nullptr; // use this model instead of loading it, common_init_from_params takes it
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
@@ -762,6 +763,7 @@ struct common_params {
 
     // "advanced" endpoints are disabled by default for better security
     bool endpoint_slots   = true;
+    bool ab_test          = false; // [TAG_AB] POST /ab
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
@@ -1086,6 +1088,9 @@ struct common_init_result {
 
     llama_model * model();
     llama_context * context();
+
+    // [TAG_AB] frees the context and gives the model to the caller, for common_params::model_reuse
+    llama_model * release_model();
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();

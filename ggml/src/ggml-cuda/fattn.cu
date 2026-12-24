@@ -899,12 +899,10 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
 }
 
 // GGML_CUDA_XAVIER_FATTN_MMA=1: attention with tensor cores on Xavier, for more than 16 columns. 0 = default, the tile kernel
+// read for each operation, see ggml-ab.h
 static bool ggml_cuda_xavier_fattn_mma() {
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_CUDA_XAVIER_FATTN_MMA");
-        return env != nullptr && atoi(env) != 0;
-    }();
-    return enabled;
+    const char * env = getenv("GGML_CUDA_XAVIER_FATTN_MMA");
+    return env != nullptr && atoi(env) != 0;
 }
 
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
@@ -1227,11 +1225,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 }
 
 int ggml_cuda_exact_cols() {
-    static const int n = [] {
-        const char * env = getenv("GGML_CUDA_EXACT_COLS");
-        return env != nullptr ? atoi(env) : 0;
-    }();
-    return n;
+    const char * env = getenv("GGML_CUDA_EXACT_COLS");
+    return env != nullptr ? atoi(env) : 0;
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

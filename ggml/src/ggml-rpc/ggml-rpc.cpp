@@ -1,4 +1,5 @@
 #include "ggml-rpc.h"
+#include "ggml-ab.h"
 #include "ggml-impl.h"
 #include "ggml-timeline.h"
 #include "ggml-backend-impl.h"
@@ -96,6 +97,7 @@ enum rpc_cmd {
     RPC_CMD_SUPPORTS_OP,
     RPC_CMD_GET_ALLOC_SIZE_BATCH,
     RPC_CMD_PAD,
+    RPC_CMD_AB,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -131,6 +133,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_GET_ALLOC_SIZE_BATCH: return "GET_ALLOC_SIZE_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
         case RPC_CMD_PAD:               return "PAD";
+        case RPC_CMD_AB:                return "AB";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -198,6 +201,7 @@ struct rpc_msg_hello_req {
 // server feature flags in rpc_msg_hello_rsp::flags
 enum rpc_dispatcher_flags : uint8_t {
     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
+    RPC_DISPATCHER_FLAGS_AB               = 1 << 1, // the server accepts RPC_CMD_AB
 };
 
 struct rpc_msg_hello_rsp {
@@ -232,6 +236,19 @@ struct rpc_msg_supports_op_req {
 
 struct rpc_msg_supports_op_rsp {
     uint8_t result;
+};
+
+// [TAG_AB]
+struct rpc_msg_ab_req {
+    uint8_t set; // 0: only get the counters and the variables
+    char    text[8192];
+};
+
+struct rpc_msg_ab_rsp {
+    uint8_t  status; // ggml_ab_status
+    uint64_t before[3];
+    uint64_t after[3];
+    char     text[8192];
 };
 
 struct rpc_msg_init_tensor_req {
@@ -398,6 +415,7 @@ RPC_MSG_TYPES(RPC_CMD_COMM_INIT,         rpc_msg_comm_init_req,         rpc_msg_
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
 RPC_MSG_TYPES(RPC_CMD_COMM_FREE,         rpc_msg_comm_free_req,         void);
 RPC_MSG_TYPES(RPC_CMD_SUPPORTS_OP,       rpc_msg_supports_op_req,       rpc_msg_supports_op_rsp);
+RPC_MSG_TYPES(RPC_CMD_AB,                rpc_msg_ab_req,                rpc_msg_ab_rsp);
 
 #undef RPC_MSG_TYPES
 
@@ -891,11 +909,13 @@ public:
     void busy_spin_release();
     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
     void free_buffer(uint64_t remote_ptr);
+    rpc_msg_ab_rsp ab(const rpc_msg_ab_req & request);
 
     bool start(const std::string & endpoint);
     void work();
 
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+    bool get_ab() const { return flags & RPC_DISPATCHER_FLAGS_AB; }
 
     ~rpc_dispatcher();
 
@@ -1722,6 +1742,15 @@ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
     call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
 }
 
+rpc_msg_ab_rsp rpc_dispatcher::ab(const rpc_msg_ab_req & request) {
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    if (request.set) {
+        // the server discards its graphs too
+        graph_uids.clear();
+    }
+    return call<RPC_CMD_AB>(request);
+}
+
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
     rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph);
@@ -2115,10 +2144,40 @@ private:
 #endif
 };
 
+// [TAG_AB] set by `ggml-rpc-server --ab-test`
+static bool rpc_ab_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_RPC_AB_TEST");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+static const ggml_ab_env & rpc_ab_env() {
+    static const ggml_ab_env env;
+    return env;
+}
+
+static ggml_backend_t rpc_backend_init(ggml_backend_dev_t dev, size_t n_threads) {
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    if (!backend) {
+        LOG_ERROR("Failed to create backend for device %s\n", ggml_backend_dev_name(dev));
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg) {
+        auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+        if (ggml_backend_set_n_threads_fn) {
+            ggml_backend_set_n_threads_fn(backend, n_threads);
+        }
+    }
+    return backend;
+}
+
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
+    rpc_server(std::vector<ggml_backend_t> & all_backends, const char * cache_dir, size_t n_threads)
+        : backends(all_backends), cache_dir(cache_dir), n_threads(n_threads) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         const char * env = getenv("GGML_RPC_ASYNC_SET");
@@ -2160,6 +2219,7 @@ public:
     bool ops_batch(rpc_cmd cmd, const std::vector<uint8_t> & input, std::vector<uint64_t> & response);
     bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+    bool ab(const rpc_msg_ab_req & request, rpc_msg_ab_rsp & response);
 
     // waits for the responses of the previous commands
     bool send_pending() { return sender.drain(); }
@@ -2216,8 +2276,11 @@ private:
         ggml_backend_comm_allreduce_tensor_t allreduce_fn    = nullptr;
     };
 
-    std::vector<ggml_backend_t> backends;
+    std::vector<ggml_backend_t> & backends; // of the process, RPC_CMD_AB creates them again
     const char * cache_dir;
+    size_t n_threads;
+    void create_backends_again(const ggml_ab_values & values);
+    bool ab_changed = false;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<rpc_graph_cache<stored_graph>> stored_graphs;
@@ -2265,7 +2328,7 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.major = RPC_PROTO_MAJOR_VERSION;
     response.minor = RPC_PROTO_MINOR_VERSION;
     response.patch = RPC_PROTO_PATCH_VERSION;
-    response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
+    response.flags = (cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0) | (rpc_ab_enabled() ? RPC_DISPATCHER_FLAGS_AB : 0);
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -3479,6 +3542,71 @@ bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request
     return true;
 }
 
+// A new backend has no captured graphs and no temporary buffers, like the one of a process that has just started. The buffers of the
+// weights do not depend on it.
+void rpc_server::create_backends_again(const ggml_ab_values & values) {
+    sender.drain();
+    sync_all_backends();
+    for (auto & sgs : stored_graphs) {
+        sgs.clear();
+    }
+    uploads_small = {};
+    uploads_large = {};
+    downloads     = {};
+    next_small    = 0;
+    next_large    = 0;
+    next_download = 0;
+    std::vector<ggml_backend_dev_t> devs;
+    for (ggml_backend_t backend : backends) {
+        devs.push_back(ggml_backend_get_device(backend));
+        ggml_backend_free(backend);
+    }
+    rpc_ab_env().set(values); // no thread of a backend runs now
+    for (size_t i = 0; i < backends.size(); i++) {
+        backends[i] = rpc_backend_init(devs[i], n_threads);
+        GGML_ASSERT(backends[i] != nullptr);
+    }
+}
+
+static ggml_ab_counts rpc_ab_counts(const std::vector<ggml_backend_t> & backends) {
+    ggml_ab_counts counts;
+    for (ggml_backend_t backend : backends) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (auto fn = (ggml_backend_ab_counts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ab_counts")) {
+            fn(&counts); // of all devices of the process
+        }
+    }
+    return counts;
+}
+
+bool rpc_server::ab(const rpc_msg_ab_req & request, rpc_msg_ab_rsp & response) {
+    const auto put_counts = [&](uint64_t (&out)[3]) {
+        const ggml_ab_counts counts = rpc_ab_counts(backends);
+        out[0] = counts.captures;
+        out[1] = counts.live;
+        out[2] = counts.gdn_cols;
+    };
+    sync_all_backends();
+    put_counts(response.before);
+    response.status = GGML_AB_OK;
+    if (request.set) {
+        ggml_ab_values values;
+        const std::string text(request.text, strnlen(request.text, sizeof(request.text)));
+        const std::string error = ggml_ab_from_text(text, values) ? ggml_ab_check(values, true) : "bad message";
+        const bool comm = std::any_of(comm_states.begin(), comm_states.end(), [](const comm_state & state) { return state.allreduce_fn != nullptr; });
+        if (!error.empty() || comm) {
+            LOG_ERROR("[%s] %s\n", __func__, error.empty() ? "a communicator is open" : "rejected, a name or a value is not allowed");
+            response.status = GGML_AB_REJECTED;
+        } else {
+            ab_changed = true;
+            create_backends_again(values);
+        }
+    }
+    put_counts(response.after);
+    snprintf(response.text, sizeof(response.text), "%s", ggml_ab_to_text(ggml_ab_env::get(true)).c_str());
+    return true;
+}
+
 rpc_server::~rpc_server() {
     // Wait for outstanding work. Destroying a communicator while its kernels are still running
     // is unsafe.
@@ -3490,6 +3618,10 @@ rpc_server::~rpc_server() {
     }
     for (auto buffer : buffers) {
         ggml_backend_buffer_free(buffer);
+    }
+    if (ab_changed) {
+        // the next client gets the initial values
+        create_backends_again({});
     }
 }
 
@@ -3519,9 +3651,9 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
     }
 }
 
-static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
+static void rpc_serve_client(std::vector<ggml_backend_t> & backends, const char * cache_dir, size_t n_threads,
                              socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+    rpc_server server(backends, cache_dir, n_threads);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -3622,6 +3754,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_COMM_INIT:         ok = rpc_serve<RPC_CMD_COMM_INIT>        (sock, server, &rpc_server::comm_init);         break;
                 case RPC_CMD_COMM_ALLREDUCE:    ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE>   (sock, server, &rpc_server::comm_allreduce);    break;
                 case RPC_CMD_COMM_FREE:         ok = rpc_serve<RPC_CMD_COMM_FREE>        (sock, server, &rpc_server::comm_free);         break;
+                case RPC_CMD_AB:                ok = rpc_ab_enabled() && rpc_serve<RPC_CMD_AB>(sock, server, &rpc_server::ab);        break;
                 default:
                     // HELLO is only valid as the first command
                     LOG_ERROR("Unhandled command: %s\n", rpc_cmd_name((enum rpc_cmd)cmd));
@@ -3654,6 +3787,10 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         RPC_PROTO_PATCH_VERSION);
     LOG_INFO("  endpoint       : %s\n", endpoint);
     LOG_INFO("  local cache    : %s\n", cache_dir ? cache_dir : "n/a");
+    if (rpc_ab_enabled()) {
+        rpc_ab_env(); // saves the initial values
+        LOG_INFO("  A/B tests      : enabled, a client can change the variables of ggml-ab.h\n");
+    }
     LOG_INFO("Devices:\n");
     for (size_t i = 0; i < n_devices; i++) {
         auto dev = devices[i];
@@ -3661,19 +3798,11 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         ggml_backend_dev_memory(dev, &free, &total);
         LOG_INFO("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
                  total / 1024 / 1024, free / 1024 / 1024);
-        auto backend = ggml_backend_dev_init(dev, nullptr);
+        auto backend = rpc_backend_init(dev, n_threads);
         if (!backend) {
-            LOG_ERROR("Failed to create backend for device %s\n", dev->iface.get_name(dev));
             return;
         }
         backends.push_back(backend);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg) {
-            auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
-            if (ggml_backend_set_n_threads_fn) {
-                ggml_backend_set_n_threads_fn(backend, n_threads);
-            }
-        }
     }
 
     std::string host;
@@ -3703,7 +3832,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
             return;
         }
         LOG_INFO("Accepted client connection\n");
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, n_threads, client_socket);
         LOG_INFO("Client connection closed\n");
     }
     rpc_transport_shutdown();
@@ -4102,12 +4231,66 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
     return true;
 }
 
+// [TAG_AB] see ggml-ab.h
+static void ggml_backend_rpc_ab(const char * endpoint, const ggml_ab_values * values, ggml_ab_rpc_info * info) {
+    *info = {};
+    auto dispatcher = get_dispatcher(endpoint);
+    if (dispatcher == nullptr) {
+        return;
+    }
+    if (!dispatcher->get_ab()) {
+        info->status = GGML_AB_DISABLED;
+        return;
+    }
+    auto request = std::make_unique<rpc_msg_ab_req>();
+    *request = {};
+    if (values != nullptr) {
+        const std::string text = ggml_ab_to_text(*values);
+        if (!ggml_ab_check(*values, true).empty() || text.size() >= sizeof(request->text)) {
+            info->status = GGML_AB_REJECTED;
+            return;
+        }
+        request->set = 1;
+        memcpy(request->text, text.data(), text.size());
+    }
+    const auto response = dispatcher->ab(*request);
+    const auto get_counts = [](const uint64_t (&in)[3]) {
+        ggml_ab_counts counts;
+        counts.captures = in[0];
+        counts.live     = in[1];
+        counts.gdn_cols = in[2];
+        return counts;
+    };
+    info->status = response.status;
+    info->before = get_counts(response.before);
+    info->after  = get_counts(response.after);
+    info->env    = std::string(response.text, strnlen(response.text, sizeof(response.text)));
+
+    if (values != nullptr) {
+        // the answers of the server can depend on the variables
+        ggml_backend_reg_t reg = ggml_backend_rpc_add_server(endpoint);
+        for (size_t i = 0; reg != nullptr && i < ggml_backend_reg_dev_count(reg); i++) {
+            auto * dev_ctx = (ggml_backend_rpc_device_context *) ggml_backend_reg_dev_get(reg, i)->context;
+            {
+                std::lock_guard<std::mutex> lock(dev_ctx->supports_op_mutex);
+                dev_ctx->supports_op_cache.clear();
+            }
+            auto * buft_ctx = (ggml_backend_rpc_buffer_type_context *) ggml_backend_rpc_buffer_type(endpoint, dev_ctx->device)->context;
+            std::lock_guard<std::mutex> lock(buft_ctx->alloc_size_mutex);
+            buft_ctx->alloc_size_cache.clear();
+        }
+    }
+}
+
 static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
         return (void *)ggml_backend_rpc_add_server;
     }
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_ab") == 0) {
+        return (void *)ggml_backend_rpc_ab;
     }
     if (std::strcmp(name, "ggml_backend_dev_graph_preprocess") == 0) {
         return (void *)ggml_backend_rpc_device_graph_preprocess;

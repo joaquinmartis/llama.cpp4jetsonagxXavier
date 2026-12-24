@@ -1741,9 +1741,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    common_fit_apply(params, mparams, cparams);
-
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = params.model_reuse;
+    params.model_reuse = nullptr;
+    if (model == NULL) {
+        common_fit_apply(params, mparams, cparams);
+        model = common_model_load(params.model.get_paths(), mparams);
+    }
     if (model == NULL) {
         return;
     }
@@ -1871,6 +1874,11 @@ llama_model * common_init_result::model() {
 
 llama_context * common_init_result::context() {
     return pimpl->context.get();
+}
+
+llama_model * common_init_result::release_model() {
+    pimpl->context.reset();
+    return pimpl->model.release();
 }
 
 common_sampler * common_init_result::sampler(llama_seq_id seq_id) {

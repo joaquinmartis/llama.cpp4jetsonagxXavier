@@ -62,6 +62,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-ab.h"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -3121,6 +3122,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    const bool        was_captured = graph != nullptr && !graph->instances.empty();
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -3335,6 +3337,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            ggml_cuda_n_captures++;
+            if (!was_captured) {
+                ggml_cuda_n_graphs_live++;
+            }
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -4802,8 +4808,21 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// [TAG_AB]
+static void ggml_backend_cuda_ab_counts(ggml_ab_counts * counts) {
+    *counts = {};
+#ifdef USE_CUDA_GRAPH
+    counts->captures = ggml_cuda_n_captures;
+    counts->live     = ggml_cuda_n_graphs_live;
+#endif // USE_CUDA_GRAPH
+    counts->gdn_cols = ggml_cuda_n_gdn_cols;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_ab_counts") == 0) {
+        return (void *)ggml_backend_cuda_ab_counts;
+    }
     if (strcmp(name, "ggml_backend_cuda_release_reserve") == 0) {
         return (void *)ggml_backend_cuda_release_reserve;
     }
