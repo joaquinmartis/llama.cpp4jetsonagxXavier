@@ -468,6 +468,20 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
     LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
+
+    if (const char * env = getenv("LLAMA_MASK_PREFIX")) {
+        cparams.mask_prefix = atoi(env) != 0;
+    }
+    if (const char * env = getenv("LLAMA_ATTN_GATHER")) {
+        cparams.attn_gather = std::max(atoi(env), 0);
+    }
+    if (const char * env = getenv("LLAMA_MTP_WINDOW"); env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_seq_max == 1) {
+        cparams.kv_window = std::max(atoi(env), 0);
+        // the cache has room for the window and a batch
+        if (cparams.kv_window > 0 && (uint64_t) cparams.kv_window + cparams.n_batch >= cparams.n_ctx_seq) {
+            cparams.kv_window = 0;
+        }
+    }
     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);

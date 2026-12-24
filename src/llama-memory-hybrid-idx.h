@@ -40,7 +40,9 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* > 0: when the cells are full, forget all but the last n_window tokens. One sequence */
+                 uint32_t   n_window = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -128,6 +130,11 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    const uint32_t n_window;
+
+    // forget the oldest tokens if n_tokens more do not fit, see n_window
+    void window_make_room(uint32_t n_tokens);
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;

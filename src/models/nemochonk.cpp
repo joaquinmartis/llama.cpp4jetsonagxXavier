@@ -576,14 +576,9 @@ class llm_graph_input_n_visible : public llm_graph_input_i {
 public:
     llm_graph_input_n_visible(const llama_kv_cache_context * mctx, uint32_t top_k) : mctx(mctx), top_k(top_k) {}
 
-    // LLAMA_ATTN_GATHER=N: from N cells, the attention reads only the cells that the indexer selects. 0 = default, off.
-    // All the tokens have to see enough cells to fill their selection
-    bool use_gather(uint32_t n_first) const {
-        static const uint32_t n_kv_min = [] {
-            const char * env = getenv("LLAMA_ATTN_GATHER");
-            return env != nullptr ? (uint32_t) std::max(0, atoi(env)) : 0;
-        }();
-        return n_kv_min > 0 && mctx->get_n_kv() >= n_kv_min && mctx->get_n_kv() > top_k && n_first + 1 >= top_k &&
+    // LLAMA_ATTN_GATHER. All the tokens have to see enough cells to fill their selection
+    bool use_gather(const llama_cparams & cparams, uint32_t n_first) const {
+        return cparams.attn_gather > 0 && mctx->get_n_kv() >= cparams.attn_gather && mctx->get_n_kv() > top_k && n_first + 1 >= top_k &&
             mctx->type_k() == GGML_TYPE_F16 && mctx->type_v() == GGML_TYPE_F16;
     }
 
@@ -603,7 +598,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn();
         uint32_t n_first = 0;
-        return n_visible->ne[1] == params.ubatch.n_tokens && mctx->is_causal_prefix(params.ubatch, n_first) && use_gather(n_first) == gather;
+        return n_visible->ne[1] == params.ubatch.n_tokens && mctx->is_causal_prefix(params.ubatch, n_first) && use_gather(params.cparams, n_first) == gather;
     }
 
     ggml_tensor * n_visible = nullptr; // I32 [1, n_tokens]
@@ -613,20 +608,16 @@ public:
     bool gather = false;
 };
 
-// LLAMA_MASK_PREFIX=0: always use the KQ mask
+// nullptr to use the KQ mask. A window does not have its tokens in the order of the cells
 ggml_tensor * llama_model_nemochonk::graph::build_n_visible(llm_graph_input_mem_hybrid * inp) {
-    static const bool enabled = [] {
-        const char * env = getenv("LLAMA_MASK_PREFIX");
-        return env == nullptr || atoi(env) != 0;
-    }();
     const auto * attn = inp->get_attn();
     uint32_t n_first = 0;
-    if (!enabled || !cparams.fused_top_k_mask || !cparams.flash_attn || !cparams.causal_attn || cparams.n_seq_max != 1 ||
+    if (!cparams.mask_prefix || cparams.kv_window > 0 || !cparams.fused_top_k_mask || !cparams.flash_attn || !cparams.causal_attn || cparams.n_seq_max != 1 ||
             attn->self_attn_mask.rows != nullptr || !attn->mctx->is_causal_prefix(ubatch, n_first)) {
         return nullptr;
     }
     auto input = std::make_unique<llm_graph_input_n_visible>(attn->mctx, hparams.indexer_top_k);
-    gather = input->gather = input->use_gather(n_first);
+    gather = input->gather = input->use_gather(cparams, n_first);
     input->n_visible = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
     ggml_set_input(input->n_visible);
     cb(input->n_visible, "inp_n_visible", -1);

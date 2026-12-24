@@ -47,6 +47,9 @@ inline constexpr ggml_ab_var GGML_AB_VARS[] = {
     { "LLAMA_MTP_DEFER",                      false },
     { "LLAMA_MTP_VOCAB",                      false },
     { "LLAMA_MTP_DRAFT_ROWS",                 false },
+    { "LLAMA_MTP_WINDOW",                     false },
+    { "LLAMA_ATTN_GATHER",                    true  },
+    { "LLAMA_MASK_PREFIX",                    false },
 };
 
 using ggml_ab_values = std::vector<std::pair<std::string, std::string>>;

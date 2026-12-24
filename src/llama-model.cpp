@@ -3225,7 +3225,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* attn_type_k       */ params.type_k,
             /* attn_type_v       */ params.type_v,
             /* attn_v_trans      */ !cparams.flash_attn,
-            /* attn_kv_size      */ cparams.n_ctx_seq,
+            /* attn_kv_size      */ cparams.kv_window > 0 ? GGML_PAD(cparams.kv_window + cparams.n_batch, 256) : cparams.n_ctx_seq,
             /* attn_n_swa        */ hparams.n_swa,
             /* attn_swa_type     */ hparams.swa_type,
             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3238,7 +3238,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
             /* filter_recr       */ std::move(layers.recr),
-            /* filter_idx        */ std::move(layers.idx));
+            /* filter_idx        */ std::move(layers.idx),
+            /* n_window          */ cparams.kv_window);
     }
 
     return new llama_memory_hybrid(
