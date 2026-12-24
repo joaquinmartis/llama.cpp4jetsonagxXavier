@@ -663,6 +663,10 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            mtp_draft_rows = llama_mtp_draft_rows(model);
+        }
+
         sched_reserve();
 
         output_split = llama_output_split::create(model, backends);
@@ -3704,6 +3708,7 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
         /*.split_output =*/ false,
+        /*.draft_rows   =*/ mtp_draft_rows.get(),
     };
 }
 

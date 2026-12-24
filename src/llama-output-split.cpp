@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string>
 
 static ggml_backend_t find_backend(const std::vector<ggml_backend_ptr> & backends, ggml_backend_dev_t dev) {
     for (const auto & backend : backends) {
@@ -20,16 +22,45 @@ static ggml_backend_t find_backend(const std::vector<ggml_backend_ptr> & backend
 }
 
 // copies the rows through the host, a part at a time
-static std::shared_ptr<llama_output_rows> copy_rows(const ggml_tensor * output, int64_t n_rows, ggml_backend_buffer_type_t buft) {
+// ids: the rows to copy in ascending order, nullptr for the first ones
+static std::shared_ptr<llama_output_rows> copy_rows(const ggml_tensor * output, int64_t n_rows, ggml_backend_buffer_type_t buft, const std::vector<int32_t> * ids = nullptr) {
     auto rows = std::make_shared<llama_output_rows>();
-    rows->ctx.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    rows->ctx.reset(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
     rows->w = ggml_new_tensor_2d(rows->ctx.get(), output->type, output->ne[0], n_rows);
     ggml_set_name(rows->w, "output.rows");
+    if (ids) {
+        rows->ids = ggml_new_tensor_1d(rows->ctx.get(), GGML_TYPE_I32, n_rows);
+        ggml_set_name(rows->ids, "output.rows_ids");
+    }
     rows->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(rows->ctx.get(), buft));
     if (!rows->buf) {
         return nullptr;
     }
     ggml_backend_buffer_set_usage(rows->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (ids) {
+        ggml_backend_tensor_set(rows->ids, ids->data(), 0, ggml_nbytes(rows->ids));
+
+        const size_t  row_size = output->nb[1];
+        const int64_t n_part   = std::max<int64_t>(8*1024*1024/row_size, 1);
+        std::vector<uint8_t> src(n_part*row_size);
+        std::vector<uint8_t> dst;
+        int64_t n_done = 0;
+        for (int64_t row0 = 0; row0 < output->ne[1] && n_done < n_rows; row0 += n_part) {
+            const int64_t row1 = std::min(row0 + n_part, output->ne[1]);
+            ggml_backend_tensor_get(output, src.data(), row0*row_size, (row1 - row0)*row_size);
+            dst.clear();
+            for (int64_t i = n_done; i < n_rows && (*ids)[i] < row1; i++) {
+                const uint8_t * row = src.data() + ((*ids)[i] - row0)*row_size;
+                dst.insert(dst.end(), row, row + row_size);
+            }
+            if (!dst.empty()) {
+                ggml_backend_tensor_set(rows->w, dst.data(), n_done*row_size, dst.size());
+                n_done += dst.size()/row_size;
+            }
+        }
+        return rows;
+    }
 
     const size_t size = ggml_nbytes(rows->w);
     std::vector<uint8_t> data(std::min<size_t>(size, 8*1024*1024));
@@ -38,6 +69,81 @@ static std::shared_ptr<llama_output_rows> copy_rows(const ggml_tensor * output, 
         ggml_backend_tensor_get(output,  data.data(), offs, n);
         ggml_backend_tensor_set(rows->w, data.data(), offs, n);
     }
+    return rows;
+}
+
+// only Latin-1 characters, and symbols from the general punctuation to the arrows and boxes
+static bool is_latin_text(const std::string & text) {
+    for (size_t i = 0; i < text.size(); ) {
+        const uint8_t c = text[i];
+        const size_t  n = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : 0;
+        if (n == 0 || i + n > text.size()) {
+            return false;
+        }
+        uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : c & 0x0F;
+        for (size_t k = 1; k < n; k++) {
+            if ((text[i + k] & 0xC0) != 0x80) {
+                return false;
+            }
+            cp = (cp << 6) | (text[i + k] & 0x3F);
+        }
+        if (cp >= 0x100 && (cp < 0x2000 || cp >= 0x2C00)) {
+            return false;
+        }
+        i += n;
+    }
+    return true;
+}
+
+std::shared_ptr<llama_output_rows> llama_mtp_draft_rows(const llama_model & model) {
+    const char * env = getenv("LLAMA_MTP_DRAFT_ROWS");
+    long long n = 0;
+    if (env == nullptr || sscanf(env, "%lld", &n) != 1 || n <= 0) {
+        return nullptr;
+    }
+    const bool by_id = strstr(env, ":id") != nullptr;
+
+    const ggml_tensor * output = model.output;
+    if (model.arch != LLM_ARCH_NEMOCHONK || output == nullptr || output->buffer == nullptr || model.no_alloc() ||
+            model.hparams.n_layer_nextn == 0 || output->ne[1] != (int64_t) model.vocab.n_tokens() ||
+            model.w_scales.get(output) != nullptr || model.w_scales.get_input(output) != nullptr) {
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_ROWS is not supported by this model\n", __func__);
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = model.dev_layer(model.hparams.n_layer());
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        LLAMA_LOG_INFO("%s: not used, the MTP layer is not in a GPU\n", __func__);
+        return nullptr;
+    }
+
+    const int64_t n_rows = std::min<int64_t>((n + 1023)/1024*1024, output->ne[1]);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto & rows = model.mtp_draft_rows;
+    if (rows && rows->w->ne[1] == n_rows && rows->by_id == by_id && ggml_backend_buffer_get_type(rows->buf.get()) == buft) {
+        return rows;
+    }
+    rows.reset();
+
+    std::vector<int32_t> ids;
+    std::vector<int32_t> others;
+    for (int32_t id = 0; id < (int32_t) output->ne[1] && (int64_t) ids.size() < n_rows; id++) {
+        (by_id || is_latin_text(model.vocab.token_to_piece(id)) ? ids : others).push_back(id);
+    }
+    others.resize(std::min<size_t>(others.size(), n_rows - ids.size()));
+    ids.insert(ids.end(), others.begin(), others.end());
+    std::sort(ids.begin(), ids.end());
+
+    rows = copy_rows(output, n_rows, buft, &ids);
+    if (!rows) {
+        LLAMA_LOG_WARN("%s: not enough memory, the drafts use the whole output matrix\n", __func__);
+        return nullptr;
+    }
+    rows->by_id = by_id;
+    LLAMA_LOG_INFO("%s: %s chooses the drafts among %d of %d tokens, the last one is %d (%.1f MiB of weights)\n", __func__,
+            ggml_backend_dev_name(dev), (int) n_rows, (int) output->ne[1], ids.back(), ggml_nbytes(rows->w)/1024.0/1024.0);
     return rows;
 }
 

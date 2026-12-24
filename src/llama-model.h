@@ -836,6 +836,7 @@ struct llama_model {
 
     // [TAG_OUTPUT_SPLIT] made by the first context that uses it
     mutable std::shared_ptr<struct llama_output_rows> output_rows;
+    mutable std::shared_ptr<struct llama_output_rows> mtp_draft_rows; // [TAG_MTP_DRAFT_ROWS]
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;

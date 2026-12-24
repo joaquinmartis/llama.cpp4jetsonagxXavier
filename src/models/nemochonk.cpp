@@ -1,4 +1,6 @@
 #include "models.h"
+
+#include "llama-output-split.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -249,11 +251,21 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     for (uint32_t i = 0; sampled && i < ubatch.n_tokens; ++i) {
         sampled = !ubatch.output || !ubatch.output[i] || samplers.count(ubatch.seq_id[i][0]) > 0;
     }
+    // [TAG_MTP_DRAFT_ROWS] the same without the output device
+    if (sampled && draft_rows) {
+        res->t_logits     = ggml_mul_mat(ctx0, draft_rows->w, x);
+        res->t_logits_ids = draft_rows->ids;
+        model.prec_policy.apply(res->t_logits, model.output);
+        cb(res->t_logits, "result_output", -1);
+        set_layer_backend(res->t_logits, n_layer);
+        return;
+    }
     if (const char * env = sampled ? getenv("LLAMA_MTP_VOCAB") : nullptr) {
         const int64_t n_rows = atoll(env)/256*256;
         if (n_rows > 0 && n_rows < model.output->ne[1]) {
             auto * part = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_rows, model.output->nb[1], 0);
             res->t_logits = ggml_mul_mat(ctx0, part, x);
+            model.prec_policy.apply(res->t_logits, model.output);
             // the scheduler does not see a view as a weight
             for (int i = 0; sched && i < ggml_backend_sched_get_n_backends(sched); ++i) {
                 ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);

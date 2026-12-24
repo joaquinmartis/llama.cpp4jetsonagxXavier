@@ -13,7 +13,14 @@ struct llama_output_rows {
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
     ggml_tensor *           w = nullptr;
+    ggml_tensor *           ids = nullptr; // I32, the token of each row. nullptr: row i is token i
+    bool                    by_id = false; // see llama_mtp_draft_rows()
 };
+
+// [TAG_MTP_DRAFT_ROWS] LLAMA_MTP_DRAFT_ROWS=N[:id]: the device of the MTP layer has a copy of N rows of the output matrix, with the same
+// bytes, and chooses the draft among their tokens, so a draft does not go through the output device. The first N tokens by id with only
+// Latin-1 characters and symbols, or with ":id" the first N of all. nullptr if it is off or it cannot be used
+std::shared_ptr<llama_output_rows> llama_mtp_draft_rows(const llama_model & model);
 
 // [TAG_OUTPUT_SPLIT] LLAMA_OUTPUT_SPLIT=N[,M]: the device of the first layer computes the first N logits of a token, while the output
 // device computes the others. M is for 2 to 4 outputs in one ubatch, by default 3/4 of N. 0 or unset turns it off. The weights are the

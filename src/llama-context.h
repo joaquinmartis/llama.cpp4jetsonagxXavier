@@ -20,6 +20,7 @@ struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
 struct llama_output_split;
+struct llama_output_rows;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -505,6 +506,9 @@ private:
 
     // [TAG_OUTPUT_SPLIT] nullptr if the output device computes all the logits
     std::unique_ptr<llama_output_split> output_split;
+
+    // [TAG_MTP_DRAFT_ROWS] nullptr if the drafts use the whole output matrix. kept until the graphs that use it are gone
+    std::shared_ptr<llama_output_rows> mtp_draft_rows;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

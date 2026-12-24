@@ -937,6 +937,7 @@ struct llm_graph_params {
     llm_graph_result * res;
 
     bool split_output = false; // [TAG_OUTPUT_SPLIT] the context computes the logits from t_embd
+    const struct llama_output_rows * draft_rows = nullptr; // [TAG_MTP_DRAFT_ROWS]
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1013,6 +1014,7 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             split_output  == other.split_output  &&
+            draft_rows    == other.draft_rows    &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1078,6 +1080,7 @@ public:
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
     bool          split_output  = false; // t_logits is not in the graph, see llm_graph_params::split_output
+    ggml_tensor * t_logits_ids = nullptr; // I32, the token of each value of t_logits. nullptr: all the tokens
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1196,6 +1199,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const bool    split_output;
+    const struct llama_output_rows * draft_rows;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
