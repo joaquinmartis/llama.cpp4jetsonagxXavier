@@ -1317,6 +1317,15 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
         }
     }
 
+    // K/V rows from a list without a bias, for GPUs without the tensor cores of Turing
+    if constexpr (DKQ == 256 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && !use_logit_softcap) {
+        if (dst->src[5]) {
+            GGML_ASSERT(use_gqa_opt && gqa_ratio % 16 == 0);
+            launch_fattn_tile_switch_ncols1<DKQ, DV, 16, use_logit_softcap, type_K, type_V, false, true>(ctx, dst);
+            return;
+        }
+    }
+
     if constexpr (DKQ == 320) {
         // This branch is only used for Mistral Small 4 which has a GQA ratio of 32.
         // On AMD, simply use that GQA ratio with 32 columns / block since we always have enough SRAM.

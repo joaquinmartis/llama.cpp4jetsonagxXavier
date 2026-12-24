@@ -513,7 +513,35 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * mask = build_indexer_mask(inp, x, il);
+    if (mask != nullptr && mask->type == GGML_TYPE_I32) {
+        return build_attn_gather(inp, q, k, v, mask, il);
+    }
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
+}
+
+// attention of each token over the cells in its row of the list, all of them visible, instead of over all the cells with a mask.
+// The sums are in the order of the list, so the last bits are not those of build_attn()
+ggml_tensor * llama_model_nemochonk::graph::build_attn_gather(
+        llm_graph_input_mem_hybrid * inp, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * cells, int il) {
+    auto * attn = inp->get_attn();
+    const auto * cache = attn->mctx;
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, v);
+    ggml_build_forward_expand(gf, k);
+    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, attn->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, cache->cpy_v(ctx0, v, attn->get_v_idxs(), il));
+
+    auto * mask = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, cells->ne[0]), 0.0f);
+    auto * cur = ggml_flash_attn_ext_rows(ctx0,
+            ggml_reshape_4d(ctx0, q, q->ne[0], 1, q->ne[1], n_tokens),
+            ggml_permute(ctx0, cache->get_k(ctx0, il), 0, 2, 1, 3),
+            ggml_permute(ctx0, cache->get_v(ctx0, il), 0, 2, 1, 3),
+            mask, cells, 1.0f/sqrtf(n_embd_head_k), 0.0f, 0.0f);
+    ggml_prec_set_acc(cur, GGML_PREC_F32);
+    cb(cur, "kqv_out", il);
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], n_tokens);
+    ggml_build_forward_expand(gf, cur);
+    return build_lora_mm(model.layers[il].wo, cur);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -546,7 +574,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
 // number of cells that each token sees, for the layers of the indexer. It replaces the KQ mask, that has a value for each cell and token
 class llm_graph_input_n_visible : public llm_graph_input_i {
 public:
-    llm_graph_input_n_visible(const llama_kv_cache_context * mctx) : mctx(mctx) {}
+    llm_graph_input_n_visible(const llama_kv_cache_context * mctx, uint32_t top_k) : mctx(mctx), top_k(top_k) {}
+
+    // LLAMA_ATTN_GATHER=N: from N cells, the attention reads only the cells that the indexer selects. 0 = default, off.
+    // All the tokens have to see enough cells to fill their selection
+    bool use_gather(uint32_t n_first) const {
+        static const uint32_t n_kv_min = [] {
+            const char * env = getenv("LLAMA_ATTN_GATHER");
+            return env != nullptr ? (uint32_t) std::max(0, atoi(env)) : 0;
+        }();
+        return n_kv_min > 0 && mctx->get_n_kv() >= n_kv_min && mctx->get_n_kv() > top_k && n_first + 1 >= top_k &&
+            mctx->type_k() == GGML_TYPE_F16 && mctx->type_v() == GGML_TYPE_F16;
+    }
 
     void set_input(const llama_ubatch * ubatch) override {
         if (!n_visible->buffer) {
@@ -564,12 +603,14 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn();
         uint32_t n_first = 0;
-        return n_visible->ne[1] == params.ubatch.n_tokens && mctx->is_causal_prefix(params.ubatch, n_first);
+        return n_visible->ne[1] == params.ubatch.n_tokens && mctx->is_causal_prefix(params.ubatch, n_first) && use_gather(n_first) == gather;
     }
 
     ggml_tensor * n_visible = nullptr; // I32 [1, n_tokens]
 
     const llama_kv_cache_context * mctx;
+    const uint32_t top_k;
+    bool gather = false;
 };
 
 // LLAMA_MASK_PREFIX=0: always use the KQ mask
@@ -584,13 +625,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_n_visible(llm_graph_input_mem_
             attn->self_attn_mask.rows != nullptr || !attn->mctx->is_causal_prefix(ubatch, n_first)) {
         return nullptr;
     }
-    auto input = std::make_unique<llm_graph_input_n_visible>(attn->mctx);
+    auto input = std::make_unique<llm_graph_input_n_visible>(attn->mctx, hparams.indexer_top_k);
+    gather = input->gather = input->use_gather(n_first);
     input->n_visible = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
     ggml_set_input(input->n_visible);
     cb(input->n_visible, "inp_n_visible", -1);
     return static_cast<llm_graph_input_n_visible *>(res->add_input(std::move(input)))->n_visible;
 }
 
+// the KQ mask of the layer, nullptr for that of the input, or the list of cells of each token (I32) for build_attn_gather()
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
@@ -633,6 +676,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
             ggml_build_forward_expand(gf, top);
             indices = indices ? ggml_concat(ctx0, indices, top, 1) : top;
             i += n;
+        }
+        if (gather) {
+            return indices;
         }
         auto * cur = ggml_top_k_mask_prefix(ctx0, n_visible, indices, cache->get_n_kv());
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, cur, il});

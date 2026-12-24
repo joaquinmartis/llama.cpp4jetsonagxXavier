@@ -3347,10 +3347,9 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 }
 
 bool llama_kv_cache_context::is_causal_prefix(const llama_ubatch & ubatch, uint32_t & n_first) const {
-    n_first = 0;
-
-    // full cache, to reserve
+    // full cache, to reserve: as if the tokens were in its last cells
     if (ubatches.empty()) {
+        n_first = std::max<int64_t>(0, (int64_t) n_kv - ubatch.n_tokens);
         return kv->get_n_stream() == 1;
     }
 
