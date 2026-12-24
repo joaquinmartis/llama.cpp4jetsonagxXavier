@@ -125,11 +125,12 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,       "weight", i), {n_embd, d}, 0);
             l.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,       "weight", i), {n_embd, d*r}, 0);
             l.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,       "weight", i), {n_embd, v*r}, 0);
-            l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,     "weight", i), {v, n_embd}, 0);
+            // the weights of the same input one after the other in memory, for LLAMA_GDN_JOIN
             l.wg         = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", i), {n_embd, v}, 0);
-            l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {k, d + r*(d + v)}, 0);
             l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), {n_embd, h}, 0);
             l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", i), {n_embd, h*r}, 0);
+            l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,     "weight", i), {v, n_embd}, 0);
+            l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {k, d + r*(d + v)}, 0);
             l.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, "weight", i), {h}, 0);
             l.ssm_dt_b   = create_tensor(tn(LLM_TENSOR_SSM_DT,       "bias",   i), {h}, 0);
             l.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,     "weight", i), {v}, 0);
@@ -533,6 +534,40 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     return build_top_k_mask(mask, indices, il);
 }
 
+// LLAMA_GDN_JOIN=N: with up to N tokens, one MUL_MAT for weights that read the same input and are one after the other in memory.
+// The results are the same bit for bit if the backend computes each row on its own, as MMVQ does. nullptr if they cannot be joined
+ggml_tensor * llama_model_nemochonk::graph::build_joined(std::initializer_list<ggml_tensor *> weights, ggml_tensor * x) {
+    static const int max_tokens = [] {
+        const char * env = getenv("LLAMA_GDN_JOIN");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    if (n_tokens > max_tokens || !loras->empty() || hdmd != nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * first = *weights.begin();
+    int64_t n_rows = 0;
+    for (const ggml_tensor * w : weights) {
+        if (w->data == nullptr || w->buffer != first->buffer || w->type != GGML_TYPE_Q8_0 || w->ne[0] != first->ne[0] ||
+                w->ne[2] != 1 || w->ne[3] != 1 || w->nb[1] != first->nb[1] || (char *) w->data != (char *) first->data + n_rows*first->nb[1]) {
+            static bool warned = false;
+            if (w->data != nullptr && !warned) {
+                LLAMA_LOG_WARN("%s: LLAMA_GDN_JOIN: %s does not follow the weights before it, they are not joined\n", __func__, w->name);
+                warned = true;
+            }
+            return nullptr;
+        }
+        n_rows += w->ne[1];
+    }
+    // not a view: a view cannot be bigger than its source
+    auto * joined = ggml_new_tensor_2d(ctx0, first->type, first->ne[0], n_rows);
+    joined->data   = first->data;
+    joined->buffer = first->buffer;
+    ggml_format_name(joined, "%s (joined)", first->name);
+    auto * res = ggml_mul_mat(ctx0, joined, x);
+    prec_policy.apply(res, first);
+    return res;
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, ggml_tensor * ids, int il) {
     const auto & l = model.layers[il];
     const int64_t h = hparams.ssm_n_group;
@@ -544,9 +579,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
-    qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+    // rows of the joined result: q, k and v (the channels), gate, alpha, beta
+    auto * joined = build_joined({ l.wq, l.wk, l.wv, l.wg, l.ssm_alpha, l.ssm_beta }, x);
+    auto joined_rows = [&](int64_t offset, int64_t rows) {
+        return ggml_view_2d(ctx0, joined, rows, n_tokens, joined->nb[1], offset*joined->nb[0]);
+    };
+    ggml_tensor * qkv;
+    if (joined) {
+        qkv = ggml_view_3d(ctx0, joined, channels, t, s, joined->nb[1], t*joined->nb[1], 0);
+    } else {
+        qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
+        qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+        qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+    }
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
     // right after the store of the conv state, so that the backend can fuse them without graph_optimize (RPC)
@@ -559,8 +604,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+    auto * beta = ggml_sigmoid(ctx0, joined ? joined_rows(channels + v*h + h, h*r) : build_lora_mm(l.ssm_beta, x));
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, joined ? joined_rows(channels + v*h, h) : build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
@@ -582,12 +627,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+    auto * gate = joined ? joined_rows(channels, v*h) : nullptr;
     if (ids) {
         out = ggml_get_rows(ctx0, out, ids);
-        x   = ggml_get_rows(ctx0, x,   ids);
+        if (joined) {
+            gate = ggml_get_rows(ctx0, gate, ids);
+        } else {
+            x = ggml_get_rows(ctx0, x, ids);
+        }
+    }
+    if (!joined) {
+        gate = build_lora_mm(l.wg, x);
     }
     const int64_t n_rows = out->ne[1];
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_rows), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_rows), l.ssm_norm);
     return build_lora_mm(l.wo, out);

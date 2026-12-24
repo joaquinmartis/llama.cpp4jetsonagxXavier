@@ -1787,6 +1787,7 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_joined(std::initializer_list<ggml_tensor *> weights, ggml_tensor * x);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, ggml_tensor * ids, int il);
     };
 };
