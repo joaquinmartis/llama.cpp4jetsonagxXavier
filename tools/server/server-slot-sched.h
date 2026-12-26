@@ -3,6 +3,8 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <array>
+#include <functional>
 #include <filesystem>
 #include <list>
 #include <memory>
@@ -83,6 +85,9 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // (optional) the state is in files with this path and the extensions of server_prompt_cache_disk::EXT_STATE, `data` is empty
+    std::string path_state;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -104,6 +109,9 @@ struct server_prompt_cache_disk_entry {
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
 
+    // direct mode: size of the state files next to this one, included in `size`
+    size_t size_state = 0;
+
     // empty for unreadable files and other compat ids, these still count towards the size limit
     server_tokens tokens;
 };
@@ -111,7 +119,7 @@ struct server_prompt_cache_disk_entry {
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
     // limit_size: in bytes, 0 = no limit
-    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd);
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd, bool direct = false);
 
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
@@ -126,8 +134,18 @@ struct server_prompt_cache_disk {
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
 
+    // direct mode: the states go between the contexts and their own files ({name}.tgt, .dft, .spec) one tensor at a time,
+    // they never have a full copy in the RAM
+    bool direct = false;
+
+    static const std::array<const char *, 3> EXT_STATE;
+
+    // writes the state files with the given path without extension, returns false on error
+    using write_state_t = std::function<bool(const std::string & path)>;
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
-    bool save(const server_prompt_cache_state & state);
+    // write_state, size_state: direct mode, state.data is not used
+    bool save(const server_prompt_cache_state & state, const write_state_t & write_state = nullptr, size_t size_state = 0);
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
@@ -169,7 +187,7 @@ private:
 };
 
 // id of everything that makes a saved state unusable when it changes
-std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft, bool direct = false);
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {

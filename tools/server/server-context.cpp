@@ -1250,6 +1250,99 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // LLAMA_CACHE_DISK_DIRECT=1: --cache-disk without the prompt cache in RAM
+    static bool cache_disk_direct() {
+        static const bool res = [] {
+            const char * env = getenv("LLAMA_CACHE_DISK_DIRECT");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        return res;
+    }
+
+    // materialize_snapshots() must be called before, the checkpoints are saved too
+    bool save_prompt_direct(server_slot & slot) {
+        const auto & tokens = slot.prompt.tokens;
+        if (tokens.empty() || tokens.size() < (size_t) prompt_cache->disk->min_tokens) {
+            return false;
+        }
+
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        server_prompt_cache_state state;
+        state.prompt = slot.prompt.clone();
+
+        return prompt_cache->disk->save(state, [&](const std::string & path) {
+            const auto & ext = server_prompt_cache_disk::EXT_STATE;
+            const llama_token dummy = 0;
+
+            // first the speculative state: it completes the memory of the draft context
+            std::vector<uint8_t> data_spec;
+            common_speculative_get_state(spec.get(), slot.id, data_spec);
+
+            if (llama_state_seq_save_file(ctx_tgt, (path + ext[0]).c_str(), slot.id, &dummy, 0) == 0) {
+                return false;
+            }
+            if (ctx_dft != nullptr && llama_state_seq_save_file(ctx_dft, (path + ext[1]).c_str(), slot.id, &dummy, 0) == 0) {
+                return false;
+            }
+            if (!data_spec.empty()) {
+                std::ofstream out(path + ext[2], std::ios::binary | std::ios::trunc);
+                out.write((const char *) data_spec.data(), data_spec.size());
+                out.close();
+                return out.good();
+            }
+            return true;
+        }, size_tgt + size_dft);
+    }
+
+    // returns false if the state of the slot is not usable anymore
+    bool load_prompt_direct(server_slot & slot, const server_task & task) {
+        int lcp = 0;
+        float f_keep = -1.0f;
+        prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp, f_keep);
+
+        server_prompt_cache_state state;
+        if (lora_should_clear_cache(prompt_cache->disk->lora, get_task_lora(task)) ||
+                !prompt_cache->disk->load(task.tokens, lcp, slot.n_ctx, state, f_keep)) {
+            return true;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const auto & ext = server_prompt_cache_disk::EXT_STATE;
+        llama_token dummy = 0;
+        size_t n_tokens = 0;
+
+        slot.prompt_clear();
+
+        if (llama_state_seq_load_file(ctx_tgt, (state.path_state + ext[0]).c_str(), slot.id, &dummy, 1, &n_tokens) == 0) {
+            SLT_WRN(slot, "failed to load the state '%s'\n", state.path_state.c_str());
+            return false;
+        }
+
+        // the draft can start without its state, it only accepts less
+        if (ctx_dft != nullptr) {
+            if (llama_state_seq_load_file(ctx_dft, (state.path_state + ext[1]).c_str(), slot.id, &dummy, 1, &n_tokens) == 0) {
+                SLT_WRN(slot, "failed to load the draft state '%s'\n", state.path_state.c_str());
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            } else {
+                std::ifstream in(state.path_state + ext[2], std::ios::binary);
+                const std::vector<uint8_t> data_spec((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (!data_spec.empty()) {
+                    common_speculative_set_state(spec.get(), slot.id, data_spec);
+                }
+            }
+        }
+
+        state.prompt.lora = prompt_cache->disk->lora;
+        slot.prompt = std::move(state.prompt);
+
+        SLT_INF(slot, "restored %d tokens from disk in %.0f ms\n", slot.prompt.n_tokens(), (ggml_time_us() - t_start) / 1000.0);
+
+        return true;
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -1259,7 +1352,11 @@ private:
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 materialize_snapshots();
-                slot.prompt_save(*prompt_cache);
+                if (prompt_cache->disk->direct) {
+                    save_prompt_direct(slot);
+                } else {
+                    slot.prompt_save(*prompt_cache);
+                }
             }
         }
 
@@ -2039,7 +2136,13 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
+        const bool disk_direct = cache_disk_direct() && !params_base.cache_disk_path.empty() && params_base.n_parallel == 1;
+        if (disk_direct) {
+            params_base.cache_ram_mib    = 0;
+            params_base.cache_idle_slots = false;
+        }
+
+        if (params_base.cache_ram_mib != 0 || disk_direct) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -2057,7 +2160,7 @@ private:
                 const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft, disk_direct), limit_size, mctx != nullptr, disk_direct);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
@@ -2393,6 +2496,17 @@ private:
         const int64_t t_start = ggml_time_us();
 
         materialize_snapshots();
+
+        if (prompt_cache->disk && prompt_cache->disk->direct) {
+            save_prompt_direct(slot);
+            const int64_t t_save = ggml_time_us();
+            if (!load_prompt_direct(slot, task)) {
+                slot.prompt_clear();
+            }
+            SLT_INF(slot, "disk prompt cache: save %.0f ms, load %.0f ms\n", (t_save - t_start) / 1000.0, (ggml_time_us() - t_save) / 1000.0);
+            return;
+        }
+
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
