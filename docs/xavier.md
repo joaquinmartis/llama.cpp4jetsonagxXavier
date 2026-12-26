@@ -249,6 +249,22 @@ Calidad en 5 textos de 32K, 18 900 posiciones pareadas contra las dos opciones a
 
 Se midió cada una por separado, entre las posiciones 2048 y 32768. No hay medida de perplejidad con las dos juntas ni más allá de 32768. Sin ninguna de las dos, 21 de 24 textos cortos salen iguales a los de la configuración anterior.
 
+### Conversaciones en disco
+
+Con un solo turno (`-np 1`), alternar entre dos conversaciones obliga a leer cada una de nuevo. Con `LLAMA_CACHE_DISK_DIRECT=1` en A, la que sale se guarda en el NVMe y la que vuelve se recupera de ahí:
+
+    export LLAMA_CACHE_DISK_DIRECT=1
+    llama-server ... --cache-ram 0 --cache-disk <carpeta> --cache-disk-max-size 40960 --cache-disk-min-tokens 1024
+
+A diferencia de `--cache-disk` solo, los estados pasan entre las placas y el archivo de a un tensor, sin una copia entera en la RAM. También sirven después de reiniciar el servidor. Los archivos contienen el texto de las conversaciones en forma de tokens: conviene una carpeta privada.
+
+| Conversación de 44 515 tokens | Tiempo |
+|---|---:|
+| Leerla de nuevo | 151,2 s |
+| Guardar la otra, recuperar esta y leer lo que falta | 6,6 s |
+
+Ocupa 662 MiB en disco. Al releer el mismo tramo desde memoria o desde disco, tres de tres textos salieron iguales; si cambia el tramo que se relee, el texto puede cambiar por redondeo. Medido con B a 30 W.
+
 ### Límites conocidos
 
 - **`LLAMA_ATTN_GATHER` antes de 37cf84716 está roto en Xavier**: el modelo solo veía las primeras 2048 celdas y perdía el final del prompt. No usarla con binarios anteriores.

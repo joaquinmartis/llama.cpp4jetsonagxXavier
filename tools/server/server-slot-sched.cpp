@@ -6,6 +6,11 @@
 #include "llama.h"
 #include "log.h"
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -114,6 +119,39 @@ struct server_cache_disk_checkpoint {
 };
 static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
 
+const std::array<const char *, 3> server_prompt_cache_disk::EXT_STATE = { ".tgt", ".dft", ".spec" };
+
+static size_t get_size_state(const fs::path & path) {
+    size_t res = 0;
+    for (const char * ext : server_prompt_cache_disk::EXT_STATE) {
+        std::error_code ec;
+        const auto size = fs::file_size(path.string() + ext, ec);
+        res += ec ? 0 : size;
+    }
+    return res;
+}
+
+static void remove_state(const fs::path & path) {
+    for (const char * ext : server_prompt_cache_disk::EXT_STATE) {
+        std::error_code ec;
+        fs::remove(path.string() + ext, ec);
+    }
+}
+
+// the RAM is shared with the GPU: do not leave hundreds of MiB of the file in the page cache
+static void drop_page_cache(const std::string & path) {
+#ifdef __linux__
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        fdatasync(fd);
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+#else
+    GGML_UNUSED(path);
+#endif
+}
+
 static std::string make_name(const std::string & compat, const server_tokens::prompt_hash & hash) {
     static const char hex[] = "0123456789abcdef";
 
@@ -156,7 +194,7 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
         throw std::runtime_error("unsupported file version");
     }
 
-    uint64_t remaining = entry.size;
+    uint64_t remaining = entry.size - entry.size_state;
     consume_bytes(remaining, sizeof(header));
     consume_bytes(remaining, header.size_tokens);
     consume_bytes(remaining, header.size_main);
@@ -178,8 +216,8 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     return header;
 }
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd)
-        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd, bool direct)
+        : direct(direct), dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
     common_file_lock lock(lock_path);
     if (!lock.acquire()) {
         return;
@@ -212,6 +250,17 @@ void server_prompt_cache_disk::refresh() {
             continue;
         }
 
+        // state files without their prompt: the server was killed while it wrote them
+        for (const char * ext : EXT_STATE) {
+            if (string_ends_with(name, ext)) {
+                const std::string base = name.substr(0, name.size() - strlen(ext));
+                if (std::regex_match(base, re_file_name) && !fs::exists(dir / base, ec)) {
+                    fs::remove(file.path(), ec);
+                }
+                break;
+            }
+        }
+
         if (!std::regex_match(name, re_file_name)) {
             continue;
         }
@@ -223,7 +272,8 @@ void server_prompt_cache_disk::refresh() {
 
         server_prompt_cache_disk_entry entry;
         entry.name   = name;
-        entry.size   = size_file;
+        entry.size_state = get_size_state(file.path());
+        entry.size   = size_file + entry.size_state;
         entry.t_used = file.last_write_time(ec);
 
         if (string_starts_with(name, compat + "-")) {
@@ -281,6 +331,7 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(entry_list::iterator it) {
     std::error_code ec;
     fs::remove(dir / it->name, ec);
+    remove_state(dir / it->name);
 
     return entries.erase(it);
 }
@@ -326,10 +377,10 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     return res;
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, const write_state_t & write_state, size_t size_state) {
     const auto & tokens = state.prompt.tokens;
 
-    if (tokens.empty() || state.data.main.empty()) {
+    if (tokens.empty() || (state.data.main.empty() && !write_state)) {
         return false;
     }
     if (!are_lora_equal(state.prompt.lora, lora)) {
@@ -341,7 +392,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    const auto checkpoints = select_checkpoints(state.prompt);
+    // direct mode: keep all of them, a client that drops the end of the last turn may need an older one
+    const auto checkpoints = write_state ?
+        std::vector<std::shared_ptr<const common_prompt_checkpoint>>(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end()) :
+        select_checkpoints(state.prompt);
     const std::string name = make_name(compat, tokens.get_hash());
 
     std::vector<char> tokens_data;
@@ -363,7 +417,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
-    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    size_t size_file = size_state + sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
 
     if (limit_size > 0 && size_file > limit_size) {
         stats.n_skips_quota++;
@@ -392,6 +446,19 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
 
     std::error_code ec;
+    if (write_state) {
+        if (!write_state(path.string())) {
+            SRV_ERR("failed to write the state of '%s'\n", path.string().c_str());
+            remove_state(path);
+            return false;
+        }
+        for (const char * ext : EXT_STATE) {
+            drop_page_cache(path.string() + ext);
+        }
+        size_file -= size_state;
+        size_state = get_size_state(path);
+        size_file += size_state;
+    }
     {
         std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
 
@@ -419,6 +486,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         if (!out.good()) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
             fs::remove(path_tmp, ec);
+            remove_state(path);
             return false;
         }
     }
@@ -428,12 +496,14 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     if (ec) {
         SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
         fs::remove(path_tmp, ec);
+        remove_state(path);
         return false;
     }
 
     server_prompt_cache_disk_entry entry;
     entry.name   = name;
     entry.size   = size_file;
+    entry.size_state = size_state;
     entry.t_used = fs::last_write_time(path, ec);
 
     // same as what refresh() reads from the file, a clone would also copy the media data
@@ -452,7 +522,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     if (limit_size > 0) {
-        while (!entries.empty() && size() > limit_size - size_file) {
+        while (!entries.empty() && size() + size_file > limit_size) {
             SRV_TRC(" - making room on disk, removing oldest file '%s' (size = %.3f MiB)\n",
                     entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
             remove(entries.begin());
@@ -536,6 +606,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
         cur.size = it->size;
+        cur.size_state = it->size_state;
         const auto header = read_header(in, compat, has_mtmd, cur);
 
         res.prompt.tokens = std::move(cur.tokens);
@@ -569,6 +640,12 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         }
         if (remaining != 0) {
             throw std::runtime_error("invalid checkpoint size");
+        }
+        if (direct) {
+            res.path_state = (dir / it->name).string();
+            if (!fs::exists(res.path_state + EXT_STATE[0])) {
+                throw std::runtime_error("the state file is missing");
+            }
         }
     } catch (const std::ios_base::failure & e) {
         SRV_WRN("skipping '%s': %s\n", it->name.c_str(), e.what());
@@ -614,7 +691,7 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft, bool direct) {
     std::string buf;
 
     compat_add(buf, id_tgt);
@@ -643,6 +720,13 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     compat_add(buf, params.control_vector_layer_end);
 
     compat_add(buf, (uint8_t) params.swa_full);
+
+    if (direct) {
+        // the draft memory only has the cells of its window
+        const char * window = getenv("LLAMA_MTP_WINDOW");
+        compat_add(buf, std::string("direct"));
+        compat_add(buf, std::string(window ? window : ""));
+    }
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
