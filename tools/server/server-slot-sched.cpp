@@ -392,7 +392,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, con
         return false;
     }
 
-    const auto checkpoints = select_checkpoints(state.prompt);
+    // direct mode: keep all of them, a client that drops the end of the last turn may need an older one
+    const auto checkpoints = write_state ?
+        std::vector<std::shared_ptr<const common_prompt_checkpoint>>(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end()) :
+        select_checkpoints(state.prompt);
     const std::string name = make_name(compat, tokens.get_hash());
 
     std::vector<char> tokens_data;
